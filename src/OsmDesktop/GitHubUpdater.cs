@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -16,40 +17,77 @@ internal sealed record UpdateReleaseInfo(
 
 internal sealed class GitHubUpdater : IDisposable
 {
+    private const string AssetZipName = "OSM-Player-win-x64.zip";
+    private const string AssetShaName = "OSM-Player-win-x64.zip.sha256";
+
     private readonly AppSettings _settings;
     private readonly HttpClient _http;
+    private readonly HttpClient _noRedirectHttp;
 
     public static Version CurrentVersion =>
         Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 1, 0);
 
     public string ReleasesPageUrl => $"https://github.com/{_settings.GitHubRepo}/releases";
+    public bool LastCheckSucceeded { get; private set; }
+    public DateTime LastCheckUtc { get; private set; } = DateTime.MinValue;
+    public string? LastError { get; private set; }
 
     public GitHubUpdater(AppSettings settings)
     {
         _settings = settings;
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd($"OSM-Player/{CurrentVersion.ToString(3)}");
+        var ua = $"OSM-Player/{CurrentVersion.ToString(3)}";
+
+        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        _http.DefaultRequestHeaders.UserAgent.ParseAdd(ua);
         _http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+
+        var noRedirectHandler = new HttpClientHandler { AllowAutoRedirect = false };
+        _noRedirectHttp = new HttpClient(noRedirectHandler) { Timeout = TimeSpan.FromSeconds(15) };
+        _noRedirectHttp.DefaultRequestHeaders.UserAgent.ParseAdd(ua);
     }
 
     public async Task<UpdateReleaseInfo?> CheckForUpdateAsync(CancellationToken ct = default)
+    {
+        LastCheckSucceeded = false;
+        LastError = null;
+        LastCheckUtc = DateTime.UtcNow;
+
+        // 1) Try GitHub Releases API first (confirms assets are uploaded).
+        var (apiOk, apiRelease, apiError) = await CheckViaApiAsync(ct);
+        if (apiOk)
+        {
+            LastCheckSucceeded = true;
+            return apiRelease;
+        }
+
+        // 2) Fallback to https://github.com/{repo}/releases/latest redirect (immune to 60/hr unauthenticated API rate limit).
+        var (redirectOk, redirectRelease, redirectError) = await CheckViaRedirectAsync(ct);
+        if (redirectOk)
+        {
+            LastCheckSucceeded = true;
+            return redirectRelease;
+        }
+
+        LastError = redirectError ?? apiError ?? "无法连接 GitHub";
+        return null;
+    }
+
+    private async Task<(bool Ok, UpdateReleaseInfo? Release, string? Error)> CheckViaApiAsync(CancellationToken ct)
     {
         try
         {
             var apiUrl = $"https://api.github.com/repos/{_settings.GitHubRepo}/releases/latest";
             using var response = await _http.GetAsync(apiUrl, ct);
-            if (!response.IsSuccessStatusCode) return null;
+            if (!response.IsSuccessStatusCode)
+                return (false, null, $"GitHub API 返回 {(int)response.StatusCode}");
 
             using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
             var root = doc.RootElement;
             var tag = root.GetProperty("tag_name").GetString() ?? "";
             var htmlUrl = root.TryGetProperty("html_url", out var h) ? h.GetString() ?? ReleasesPageUrl : ReleasesPageUrl;
 
-            var normalized = tag.TrimStart('v', 'V').Split('-')[0];
-            if (!Version.TryParse(normalized, out var remoteVersion)) return null;
-            var current = new Version(CurrentVersion.Major, CurrentVersion.Minor, Math.Max(0, CurrentVersion.Build));
-            var remote = new Version(remoteVersion.Major, remoteVersion.Minor, Math.Max(0, remoteVersion.Build));
-            if (remote <= current) return null;
+            if (!TryParseNewerVersion(tag, CurrentVersion, out var remote))
+                return (true, null, null);
 
             string? zipUrl = null;
             string? shaUrl = null;
@@ -59,20 +97,99 @@ internal sealed class GitHubUpdater : IDisposable
                 {
                     var name = asset.GetProperty("name").GetString() ?? "";
                     var dl = asset.GetProperty("browser_download_url").GetString() ?? "";
-                    if (name.Equals("OSM-Player-win-x64.zip", StringComparison.OrdinalIgnoreCase))
+                    if (name.Equals(AssetZipName, StringComparison.OrdinalIgnoreCase))
                         zipUrl = dl;
-                    else if (name.Equals("OSM-Player-win-x64.zip.sha256", StringComparison.OrdinalIgnoreCase))
+                    else if (name.Equals(AssetShaName, StringComparison.OrdinalIgnoreCase))
                         shaUrl = dl;
                 }
             }
 
-            if (string.IsNullOrWhiteSpace(zipUrl)) return null;
-            return new UpdateReleaseInfo(remote, tag, ApplyMirror(zipUrl), string.IsNullOrWhiteSpace(shaUrl) ? null : ApplyMirror(shaUrl), htmlUrl);
+            if (string.IsNullOrWhiteSpace(zipUrl))
+                return (true, null, null);
+
+            return (true, new UpdateReleaseInfo(
+                remote,
+                tag,
+                ApplyMirror(zipUrl),
+                string.IsNullOrWhiteSpace(shaUrl) ? null : ApplyMirror(shaUrl),
+                htmlUrl), null);
         }
-        catch
+        catch (Exception ex)
         {
-            return null;
+            return (false, null, ex.Message);
         }
+    }
+
+    private async Task<(bool Ok, UpdateReleaseInfo? Release, string? Error)> CheckViaRedirectAsync(CancellationToken ct)
+    {
+        try
+        {
+            var latestUrl = $"https://github.com/{_settings.GitHubRepo}/releases/latest";
+            using var req = new HttpRequestMessage(HttpMethod.Head, latestUrl);
+            using var res = await _noRedirectHttp.SendAsync(req, ct);
+
+            var location = res.Headers.Location?.ToString() ?? "";
+            if (string.IsNullOrWhiteSpace(location))
+            {
+                // Some proxies disallow HEAD on github.com; retry with GET headers-only.
+                using var getReq = new HttpRequestMessage(HttpMethod.Get, latestUrl);
+                using var getRes = await _noRedirectHttp.SendAsync(getReq, HttpCompletionOption.ResponseHeadersRead, ct);
+                location = getRes.Headers.Location?.ToString() ?? "";
+            }
+
+            var tag = ExtractTagFromRedirect(location);
+            if (string.IsNullOrWhiteSpace(tag))
+                return (false, null, $"无法解析最新版本重定向 ({(int)res.StatusCode})");
+
+            if (!TryParseNewerVersion(tag, CurrentVersion, out var remote))
+                return (true, null, null);
+
+            var rawZipUrl = $"https://github.com/{_settings.GitHubRepo}/releases/download/{tag}/{AssetZipName}";
+            var rawShaUrl = $"https://github.com/{_settings.GitHubRepo}/releases/download/{tag}/{AssetShaName}";
+            var htmlUrl = $"https://github.com/{_settings.GitHubRepo}/releases/tag/{tag}";
+
+            // Confirm the zip asset is already published before prompting.
+            using var headAsset = new HttpRequestMessage(HttpMethod.Head, ApplyMirror(rawZipUrl));
+            using var assetRes = await _noRedirectHttp.SendAsync(headAsset, ct);
+            var assetReady = assetRes.IsSuccessStatusCode ||
+                             assetRes.StatusCode is HttpStatusCode.Found or HttpStatusCode.MovedPermanently or HttpStatusCode.RedirectKeepVerb or HttpStatusCode.TemporaryRedirect;
+            if (!assetReady)
+                return (true, null, null);
+
+            return (true, new UpdateReleaseInfo(
+                remote,
+                tag,
+                ApplyMirror(rawZipUrl),
+                ApplyMirror(rawShaUrl),
+                htmlUrl), null);
+        }
+        catch (Exception ex)
+        {
+            return (false, null, ex.Message);
+        }
+    }
+
+    internal static string? ExtractTagFromRedirect(string? location)
+    {
+        if (string.IsNullOrWhiteSpace(location)) return null;
+        const string marker = "/releases/tag/";
+        var idx = location.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0) return null;
+        var tag = location[(idx + marker.Length)..].Trim();
+        var q = tag.IndexOfAny(['?', '#', '/']);
+        if (q >= 0) tag = tag[..q];
+        return Uri.UnescapeDataString(tag);
+    }
+
+    internal static bool TryParseNewerVersion(string tag, Version currentVersion, out Version remote)
+    {
+        remote = new Version(0, 0, 0);
+        if (string.IsNullOrWhiteSpace(tag)) return false;
+        var normalized = tag.Trim().TrimStart('v', 'V').Split('-')[0];
+        if (!Version.TryParse(normalized, out var parsed)) return false;
+        var current = new Version(currentVersion.Major, currentVersion.Minor, Math.Max(0, currentVersion.Build));
+        remote = new Version(parsed.Major, parsed.Minor, Math.Max(0, parsed.Build));
+        return remote > current;
     }
 
     public async Task<string> DownloadAndApplyUpdateAsync(UpdateReleaseInfo release, CancellationToken ct = default, bool launchSwapper = true)
@@ -85,7 +202,7 @@ internal sealed class GitHubUpdater : IDisposable
         if (Directory.Exists(workRoot)) Directory.Delete(workRoot, true);
         Directory.CreateDirectory(workRoot);
 
-        var zipPath = Path.Combine(workRoot, "OSM-Player-win-x64.zip");
+        var zipPath = Path.Combine(workRoot, AssetZipName);
         using (var dlClient = new HttpClient { Timeout = TimeSpan.FromMinutes(5) })
         {
             dlClient.DefaultRequestHeaders.UserAgent.ParseAdd($"OSM-Player/{CurrentVersion.ToString(3)}");
@@ -161,5 +278,9 @@ internal sealed class GitHubUpdater : IDisposable
         return prefix.EndsWith('/') ? prefix + url : prefix + "/" + url;
     }
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        _http.Dispose();
+        _noRedirectHttp.Dispose();
+    }
 }

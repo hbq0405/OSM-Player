@@ -23,7 +23,12 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private readonly AppSettings _settings;
     private readonly OsmSessionReporter _reporter;
     private readonly DanmakuOverlayController _danmaku;
+    private readonly LinkedAudioSyncController _linkedAudio;
     private readonly Panel _videoHost;
+    private readonly Panel _updateBanner;
+    private readonly Label _updateBannerLabel;
+    private readonly Button _updateBannerAction;
+    private readonly Button _updateBannerClose;
     private readonly Panel _miniBar;
     private readonly MediaScrubberControl _miniScrubber;
     private readonly Label _miniTitle;
@@ -31,6 +36,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private readonly Button _miniPrevButton;
     private readonly Button _miniPlayButton;
     private readonly Button _miniNextButton;
+    private readonly Button _miniMusicButton;
     private readonly Button _miniDanmakuButton;
     private readonly Button _miniMuteButton;
     private readonly Button _miniRotateButton;
@@ -41,6 +47,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private readonly FullscreenHudForm _hud;
     private readonly PlaybackDetailsForm _detailsForm;
     private readonly System.Windows.Forms.Timer _uiTimer;
+    private readonly System.Windows.Forms.Timer _linkedSyncTimer;
     private readonly System.Windows.Forms.Timer _hideHudTimer;
     private readonly System.Windows.Forms.Timer _clickToggleTimer;
 
@@ -49,6 +56,11 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private List<ChapterRegion> _chapters = new();
     private int _skipMode;
     private bool _introAutoSkipped;
+    private double _masterVolume;
+    private bool _masterMuted;
+    private string? _availableUpdateTag;
+    private string? _dismissedUpdateTag;
+    private bool _updateDownloading;
     private bool _isFullscreen;
     private bool _pinnedTopMost;
     private bool _showDetails;
@@ -65,6 +77,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private bool _closingApp;
 
     public event Action<string, string>? ActionRequested;
+    public event Action? UpdateRequested;
+    public event Action? PlaybackStarted;
 
     public bool IsFullscreen => _isFullscreen;
     public bool IsPlayingActive => _activePlay != null && Visible;
@@ -77,6 +91,11 @@ internal sealed class PlayerForm : Form, IMessageFilter
         PlayerTheme.SetAccentHex(settings.AccentColor);
         _reporter = new OsmSessionReporter(settings.AllowInsecureTls);
         _danmaku = new DanmakuOverlayController(settings);
+        _linkedAudio = new LinkedAudioSyncController(
+            settings,
+            (text, ms) => _mpv?.ShowOsd(text, ms),
+            () => SafeBeginInvoke(UpdateLinkedAudioButtonVisual));
+        _masterVolume = Math.Clamp(settings.Volume, 0, 150);
         _pinnedTopMost = settings.PinnedTopMost;
 
         Text = "OSM 硬解浮窗";
@@ -107,6 +126,45 @@ internal sealed class PlayerForm : Form, IMessageFilter
             Visible = false
         };
         _videoHost.Controls.Add(_statusOverlay);
+
+        _updateBanner = new Panel
+        {
+            Height = 30,
+            Width = 228,
+            BackColor = Color.FromArgb(228, 22, 27, 26),
+            Padding = new Padding(8, 2, 4, 2),
+            Visible = false
+        };
+        _updateBannerClose = PlayerTheme.MakeButton("×", "暂时隐藏此版本提示", 22, 24, 9.5f);
+        _updateBannerClose.Dock = DockStyle.Right;
+        _updateBannerClose.ForeColor = PlayerTheme.TextMuted;
+        _updateBannerClose.Click += (_, _) =>
+        {
+            _dismissedUpdateTag = _availableUpdateTag;
+            _updateBanner.Visible = false;
+        };
+
+        _updateBannerAction = PlayerTheme.MakeButton("立即更新", "自动下载校验并重启更新", 0, 24, 8f, true, "Segoe UI");
+        _updateBannerAction.Dock = DockStyle.Right;
+        _updateBannerAction.BackColor = PlayerTheme.Accent;
+        _updateBannerAction.ForeColor = Color.White;
+        _updateBannerAction.Click += (_, _) => UpdateRequested?.Invoke();
+
+        _updateBannerLabel = new Label
+        {
+            Dock = DockStyle.Fill,
+            ForeColor = PlayerTheme.TextPrimary,
+            Font = new Font("Segoe UI", 8.2f, FontStyle.Bold),
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoEllipsis = true,
+            Text = "新版本可用"
+        };
+
+        _updateBanner.Controls.Add(_updateBannerLabel);
+        _updateBanner.Controls.Add(_updateBannerAction);
+        _updateBanner.Controls.Add(_updateBannerClose);
+        _videoHost.Controls.Add(_updateBanner);
+        _updateBanner.BringToFront();
 
         // Frameless mini bottom bar matching OSM Web .web-mini-controls + chapter tags
         _miniBar = new Panel
@@ -156,6 +214,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _miniNextButton = PlayerTheme.MakeButton("⏭", "下一集", 26, 30, 9.5f);
         _miniNextButton.Click += (_, _) => ActionRequested?.Invoke("next", _activePlay?.SessionId ?? "");
 
+        _miniMusicButton = PlayerTheme.MakeButton("♪", "切换到音乐原声 (A)", 26, 30, 10.5f, true, "Segoe UI");
+        _miniMusicButton.Visible = false;
+        _miniMusicButton.Click += (_, _) => ToggleLinkedAudio();
+
         _miniDanmakuButton = PlayerTheme.MakeButton("弹", "左键开/关弹幕 (D) · 右键设置", 26, 30, 9f, true, "Segoe UI");
         _miniDanmakuButton.MouseUp += (_, e) =>
         {
@@ -164,7 +226,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         };
 
         _miniMuteButton = PlayerTheme.MakeButton("🔊", "静音 (M) · 滚轮调音量", 26, 30, 9.5f);
-        _miniMuteButton.Click += (_, _) => _mpv?.ToggleMute();
+        _miniMuteButton.Click += (_, _) => ToggleMute();
 
         _miniRotateButton = PlayerTheme.MakeButton("↻", "顺时针旋转 90° (R)", 26, 30, 10.5f);
         _miniRotateButton.Click += (_, _) => _mpv?.Rotate90();
@@ -180,7 +242,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
         miniButtons.Controls.AddRange([
             _miniSkipButton, _miniPrevButton, _miniPlayButton, _miniNextButton,
-            _miniDanmakuButton, _miniMuteButton, _miniRotateButton, _miniMoreButton,
+            _miniMusicButton, _miniDanmakuButton, _miniMuteButton, _miniRotateButton, _miniMoreButton,
             _miniFullscreenButton, _miniCloseButton
         ]);
 
@@ -212,8 +274,9 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _hud.PlayPauseClicked += () => _mpv?.TogglePause();
         _hud.SeekDeltaRequested += delta => _mpv?.SeekRelative(delta);
         _hud.SeekAbsoluteRequested += sec => _mpv?.SeekAbsolute(sec);
-        _hud.MuteToggled += () => _mpv?.ToggleMute();
+        _hud.MuteToggled += ToggleMute;
         _hud.VolumeRequested += SetVolume;
+        _hud.LinkedAudioToggled += ToggleLinkedAudio;
         _hud.DanmakuMenuRequested += ShowDanmakuMenu;
         _hud.AudioMenuRequested += ShowAudioMenu;
         _hud.SubtitleMenuRequested += ShowSubtitleMenu;
@@ -228,6 +291,13 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
         _uiTimer = new System.Windows.Forms.Timer { Interval = 250 };
         _uiTimer.Tick += (_, _) => RefreshUiTick();
+
+        _linkedSyncTimer = new System.Windows.Forms.Timer { Interval = 50 };
+        _linkedSyncTimer.Tick += (_, _) =>
+        {
+            if (_linkedAudio.Enabled || _linkedAudio.Active)
+                _linkedAudio.Tick(_mpv, _masterVolume, _masterMuted);
+        };
 
         _hideHudTimer = new System.Windows.Forms.Timer { Interval = 2800 };
         _hideHudTimer.Tick += (_, _) =>
@@ -262,6 +332,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         base.OnSizeChanged(e);
         if (_statusOverlay == null) return;
         CenterOverlay();
+        PositionUpdateBanner();
         if (!_isFullscreen && Visible && WindowState == FormWindowState.Normal)
         {
             _settings.FloatingWidth = Width;
@@ -330,15 +401,22 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 break;
             case Keys.Up:
                 e.Handled = true;
-                if (_mpv != null) SetVolume(_mpv.Volume + 5);
+                if (_mpv != null) SetVolume(_masterVolume + 5);
                 break;
             case Keys.Down:
                 e.Handled = true;
-                if (_mpv != null) SetVolume(_mpv.Volume - 5);
+                if (_mpv != null) SetVolume(_masterVolume - 5);
                 break;
             case Keys.M:
                 e.Handled = true;
-                _mpv?.ToggleMute();
+                ToggleMute();
+                break;
+            case Keys.A:
+                if (_linkedAudio.Available)
+                {
+                    e.Handled = true;
+                    ToggleLinkedAudio();
+                }
                 break;
             case Keys.D:
                 e.Handled = true;
@@ -375,13 +453,16 @@ internal sealed class PlayerForm : Form, IMessageFilter
     {
         if (!Visible || _videoHost.IsDisposed || !_videoHost.IsHandleCreated) return false;
         if (m.HWnd != _videoHost.Handle && !IsChild(_videoHost.Handle, m.HWnd)) return false;
+        if (_updateBanner.Visible && _updateBanner.IsHandleCreated &&
+            (m.HWnd == _updateBanner.Handle || IsChild(_updateBanner.Handle, m.HWnd)))
+            return false;
 
         switch (m.Msg)
         {
             case WmMouseWheel:
                 var delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
                 if (_mpv != null && delta != 0)
-                    SetVolume(_mpv.Volume + (delta > 0 ? 5 : -5));
+                    SetVolume(_masterVolume + (delta > 0 ? 5 : -5));
                 return true;
 
             case WmLButtonDblClk:
@@ -481,14 +562,19 @@ internal sealed class PlayerForm : Form, IMessageFilter
         if (command.Volume is >= 0 and <= 1.5)
         {
             var vol = command.Volume.Value <= 1.5 ? command.Volume.Value * 100 : command.Volume.Value;
-            _mpv!.SetVolume(vol);
+            SetVolume(vol, showOsd: false);
         }
 
+        _linkedAudio.Reset(_mpv, _masterVolume, _masterMuted);
         _reporter.Begin(command);
         _mpv!.Load(command.Url!, command.Headers, command.StartTime, command.Rate, command.UserAgent);
         _danmaku.Attach(_mpv!, command);
         UpdateDanmakuButtonVisual();
+        UpdateLinkedAudioButtonVisual();
+        RefreshUpdateBannerVisual();
         _uiTimer.Start();
+        _linkedSyncTimer.Start();
+        PlaybackStarted?.Invoke();
     }
 
     public void UpdateControls(BridgeMessage command)
@@ -517,6 +603,14 @@ internal sealed class PlayerForm : Form, IMessageFilter
             case "stop":
                 StopAndHide(notifyWeb: false);
                 break;
+            case "linkedAudio":
+                if (!string.IsNullOrEmpty(command.SessionId) &&
+                    !string.IsNullOrEmpty(_activePlay?.SessionId) &&
+                    !string.Equals(command.SessionId, _activePlay.SessionId, StringComparison.Ordinal))
+                    break;
+                _linkedAudio.ApplyCommand(command, _mpv, _masterVolume, _masterMuted);
+                UpdateLinkedAudioButtonVisual();
+                break;
             case "metadata":
                 if (!string.IsNullOrWhiteSpace(command.Title))
                 {
@@ -543,13 +637,16 @@ internal sealed class PlayerForm : Form, IMessageFilter
             Duration = dur,
             Paused = _mpv?.Paused ?? true,
             Buffering = _mpv?.Buffering ?? false,
-            Volume = _mpv?.Volume ?? _settings.Volume,
+            Volume = _masterVolume,
             Rate = _mpv?.Speed ?? 1.0,
             Fullscreen = _isFullscreen,
             Pinned = _pinnedTopMost,
             Hwdec = _mpv?.HwdecCurrent ?? "",
             VideoCodec = _mpv?.VideoCodec ?? "",
-            AudioCodec = _mpv?.AudioCodec ?? "",
+            AudioCodec = _linkedAudio.Active && !string.IsNullOrWhiteSpace(_linkedAudio.AudioCodec) ? _linkedAudio.AudioCodec : (_mpv?.AudioCodec ?? ""),
+            LinkedAudioAvailable = _linkedAudio.Available,
+            LinkedAudioEnabled = _linkedAudio.Enabled,
+            LinkedAudioActive = _linkedAudio.Active,
             Error = _lastError
         };
     }
@@ -569,7 +666,9 @@ internal sealed class PlayerForm : Form, IMessageFilter
         var dur = (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration;
         _reporter.Stop(pos, dur, completed: false);
         _danmaku.Reset();
+        _linkedAudio.Reset(_mpv, _masterVolume, _masterMuted);
         _uiTimer.Stop();
+        _linkedSyncTimer.Stop();
         _hideHudTimer.Stop();
         _clickToggleTimer.Stop();
         _mpv?.Stop();
@@ -588,9 +687,11 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _closingApp = true;
         Application.RemoveMessageFilter(this);
         _uiTimer.Stop();
+        _linkedSyncTimer.Stop();
         _hideHudTimer.Stop();
         _clickToggleTimer.Stop();
         _danmaku.Dispose();
+        _linkedAudio.Dispose();
         _reporter.Stop(_mpv?.CurrentTime ?? 0, (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration, completed: false);
         _reporter.Dispose();
         _hud.Dispose();
@@ -647,9 +748,72 @@ internal sealed class PlayerForm : Form, IMessageFilter
             _settings.Save();
         }
         _miniSkipButton.BackColor = PlayerTheme.Accent;
+        _updateBannerAction.BackColor = PlayerTheme.Accent;
         _miniScrubber.Invalidate();
         _hud.RefreshAccent();
         UpdateDanmakuButtonVisual();
+        UpdateLinkedAudioButtonVisual();
+    }
+
+    public void SetAvailableUpdate(string tagName)
+    {
+        if (string.IsNullOrWhiteSpace(tagName)) return;
+        _availableUpdateTag = tagName.Trim();
+        _updateDownloading = false;
+        RefreshUpdateBannerVisual();
+    }
+
+    public void SetUpdateDownloading(string tagName)
+    {
+        _availableUpdateTag = tagName.Trim();
+        _updateDownloading = true;
+        _dismissedUpdateTag = null;
+        RefreshUpdateBannerVisual();
+    }
+
+    private void RefreshUpdateBannerVisual()
+    {
+        if (string.IsNullOrWhiteSpace(_availableUpdateTag) ||
+            string.Equals(_dismissedUpdateTag, _availableUpdateTag, StringComparison.OrdinalIgnoreCase))
+        {
+            _updateBanner.Visible = false;
+            return;
+        }
+        _updateBannerLabel.Text = _updateDownloading
+            ? $"正在下载 {_availableUpdateTag}…"
+            : $"新版本 {_availableUpdateTag} 可用";
+        _updateBannerAction.Visible = !_updateDownloading;
+        _updateBannerAction.BackColor = PlayerTheme.Accent;
+        _updateBannerClose.Visible = !_updateDownloading;
+        _updateBanner.Visible = true;
+        PositionUpdateBanner();
+        _updateBanner.BringToFront();
+    }
+
+    private void PositionUpdateBanner()
+    {
+        if (_updateBanner == null || !_updateBanner.Visible) return;
+        var w = Math.Min(236, Math.Max(180, _videoHost.Width - 16));
+        _updateBanner.Width = w;
+        _updateBanner.Location = new Point(Math.Max(8, _videoHost.Width - w - 10), 10);
+    }
+
+    private void ToggleLinkedAudio()
+    {
+        if (!_linkedAudio.Available || _mpv == null) return;
+        var nextEnabled = !_linkedAudio.Enabled;
+        _linkedAudio.SetEnabledByUser(nextEnabled, _mpv, _masterVolume, _masterMuted);
+        UpdateLinkedAudioButtonVisual();
+        if (!string.IsNullOrEmpty(_activePlay?.SessionId))
+            ActionRequested?.Invoke(nextEnabled ? "linkedAudioEnable" : "linkedAudioDisable", _activePlay.SessionId);
+    }
+
+    private void UpdateLinkedAudioButtonVisual()
+    {
+        _miniMusicButton.Visible = _linkedAudio.Available;
+        if (!_linkedAudio.Available) return;
+        _miniMusicButton.ForeColor = _linkedAudio.Enabled ? PlayerTheme.Accent : PlayerTheme.TextMuted;
+        _miniMusicButton.Text = _linkedAudio.Busy ? "…" : "♪";
     }
 
     private void ToggleDanmaku()
@@ -776,8 +940,9 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
         _miniScrubber.SetProgress(pos, dur);
         _miniPlayButton.Text = _mpv.Paused ? "▶" : "⏸";
-        _miniMuteButton.Text = _mpv.Muted || _mpv.Volume <= 0 ? "🔇" : "🔊";
+        _miniMuteButton.Text = _masterMuted || _masterVolume <= 0 ? "🔇" : "🔊";
         UpdateDanmakuButtonVisual();
+        UpdateLinkedAudioButtonVisual();
 
         var activeChap = ActiveChapterAt(pos, dur);
         string? skipLabel = null;
@@ -813,11 +978,14 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 pos,
                 dur,
                 _mpv.Paused,
-                _mpv.Muted,
-                _mpv.Volume,
+                _masterMuted,
+                _masterVolume,
                 _mpv.Speed,
                 _mpv.Rotation,
                 _danmaku.Enabled,
+                _linkedAudio.Available,
+                _linkedAudio.Enabled,
+                _linkedAudio.Busy,
                 skipLabel,
                 _miniPrevButton.Visible,
                 _miniNextButton.Visible);
@@ -825,7 +993,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
         if (_showDetails && _detailsForm.Visible)
         {
-            _detailsForm.UpdateDetails(_mpv, _isFullscreen ? Screen.FromControl(this).Bounds : Bounds);
+            _detailsForm.UpdateDetails(_mpv, _isFullscreen ? Screen.FromControl(this).Bounds : Bounds, _linkedAudio);
         }
 
         _reporter.OnTick(pos, dur, _mpv.Paused);
@@ -839,7 +1007,9 @@ internal sealed class PlayerForm : Form, IMessageFilter
             parts.Add(ShortCodec(_mpv.VideoCodec));
         if (!string.IsNullOrWhiteSpace(_mpv.HwdecCurrent) && _mpv.HwdecCurrent != "no")
             parts.Add(_mpv.HwdecCurrent.ToUpperInvariant());
-        if (!string.IsNullOrWhiteSpace(_mpv.AudioCodec))
+        if (_linkedAudio.Active && !string.IsNullOrWhiteSpace(_linkedAudio.AudioCodec))
+            parts.Add($"♪ {ShortCodec(_linkedAudio.AudioCodec)}");
+        else if (!string.IsNullOrWhiteSpace(_mpv.AudioCodec))
             parts.Add($"{ShortCodec(_mpv.AudioCodec)}{(_mpv.AudioChannels > 0 ? $" {_mpv.AudioChannels}ch" : "")}");
         return parts.Count > 0 ? string.Join(" · ", parts) : "libmpv";
     }
@@ -860,12 +1030,25 @@ internal sealed class PlayerForm : Form, IMessageFilter
         return raw.Length > 10 ? raw[..10].ToUpperInvariant() : raw.ToUpperInvariant();
     }
 
-    private void SetVolume(double volume)
+    private void SetVolume(double volume) => SetVolume(volume, showOsd: true);
+
+    private void SetVolume(double volume, bool showOsd)
     {
         if (_mpv == null) return;
-        _mpv.SetVolume(volume);
-        _settings.Volume = _mpv.Volume;
+        _masterVolume = Math.Clamp(Math.Round(volume), 0, 150);
+        if (_masterVolume > 0 && _masterMuted) _masterMuted = false;
+        _linkedAudio.ApplyOutputVolumes(_mpv, _masterVolume, _masterMuted, force: true);
+        _settings.Volume = _masterVolume;
         _settings.Save();
+        if (showOsd) _mpv.ShowOsd($"音量 {_masterVolume:0}%");
+    }
+
+    private void ToggleMute()
+    {
+        if (_mpv == null) return;
+        _masterMuted = !_masterMuted;
+        _linkedAudio.ApplyOutputVolumes(_mpv, _masterVolume, _masterMuted, force: true);
+        _mpv.ShowOsd(_masterMuted ? "已静音" : $"音量 {_masterVolume:0}%");
     }
 
     private void TogglePin()
@@ -1071,21 +1254,40 @@ internal sealed class PlayerForm : Form, IMessageFilter
     {
         if (_mpv == null) return;
         var tracks = _mpv.Tracks.Where(t => t.Type == "audio").ToList();
-        if (tracks.Count == 0)
+        if (tracks.Count == 0 && !_linkedAudio.Available)
         {
             items.Add(new ToolStripMenuItem("暂无可用音轨") { Enabled = false });
             return;
         }
         foreach (var track in tracks)
         {
-            var item = new ToolStripMenuItem(track.DisplayLabel()) { Checked = track.Selected };
+            var item = new ToolStripMenuItem(track.DisplayLabel()) { Checked = track.Selected && !_linkedAudio.Enabled };
             var id = track.Id.ToString();
             item.Click += (_, _) =>
             {
+                if (_linkedAudio.Enabled)
+                {
+                    _linkedAudio.SetEnabledByUser(false, _mpv, _masterVolume, _masterMuted);
+                    UpdateLinkedAudioButtonVisual();
+                    if (!string.IsNullOrEmpty(_activePlay?.SessionId))
+                        ActionRequested?.Invoke("linkedAudioDisable", _activePlay.SessionId);
+                }
                 _mpv.SetAudioTrack(id);
                 _mpv.ShowOsd($"音轨：{track.DisplayLabel()}");
             };
             items.Add(item);
+        }
+
+        if (_linkedAudio.Available)
+        {
+            if (tracks.Count > 0) items.Add(new ToolStripSeparator());
+            var label = _linkedAudio.Busy ? "♪ 音乐原声（准备中…）" : "♪ 音乐原声";
+            var musicItem = new ToolStripMenuItem(label) { Checked = _linkedAudio.Enabled };
+            musicItem.Click += (_, _) =>
+            {
+                if (!_linkedAudio.Enabled) ToggleLinkedAudio();
+            };
+            items.Add(musicItem);
         }
     }
 

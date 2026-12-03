@@ -16,6 +16,7 @@ internal sealed class FullscreenHudForm : Form
     private readonly Button _nextButton;
     private readonly Button _muteButton;
     private readonly VolumeSliderControl _volumeSlider;
+    private readonly Button _musicButton;
     private readonly Button _danmakuButton;
     private readonly Button _audioButton;
     private readonly Button _subtitleButton;
@@ -33,6 +34,7 @@ internal sealed class FullscreenHudForm : Form
     public event Action<double>? SeekAbsoluteRequested;
     public event Action? MuteToggled;
     public event Action<double>? VolumeRequested;
+    public event Action? LinkedAudioToggled;
     public event Action<Control>? DanmakuMenuRequested;
     public event Action<Control>? AudioMenuRequested;
     public event Action<Control>? SubtitleMenuRequested;
@@ -192,6 +194,10 @@ internal sealed class FullscreenHudForm : Form
             BackColor = PlayerTheme.Surface
         };
 
+        _musicButton = PlayerTheme.MakeButton("♪ 音乐原声", "切换音乐原声 / MV 原声 (A)", 0, 30, 9f, true, "Segoe UI");
+        _musicButton.Visible = false;
+        _musicButton.Click += (_, _) => { UserActivity?.Invoke(); LinkedAudioToggled?.Invoke(); };
+
         _danmakuButton = PlayerTheme.MakeButton("弹幕", "弹幕开关与设置 (D)", 0, 30, 9f, true, "Segoe UI");
         _danmakuButton.Click += (_, _) => { UserActivity?.Invoke(); DanmakuMenuRequested?.Invoke(_danmakuButton); };
 
@@ -214,7 +220,7 @@ internal sealed class FullscreenHudForm : Form
         _exitFullscreenButton.ForeColor = PlayerTheme.Accent;
         _exitFullscreenButton.Click += (_, _) => ExitFullscreenClicked?.Invoke();
 
-        rightFlow.Controls.AddRange([_danmakuButton, _audioButton, _subtitleButton, _speedButton, _rotateButton, _detailsButton, _exitFullscreenButton]);
+        rightFlow.Controls.AddRange([_musicButton, _danmakuButton, _audioButton, _subtitleButton, _speedButton, _rotateButton, _detailsButton, _exitFullscreenButton]);
 
         buttonRow.Controls.Add(leftFlow);
         buttonRow.Controls.Add(rightFlow);
@@ -272,6 +278,9 @@ internal sealed class FullscreenHudForm : Form
         double speed,
         int rotation,
         bool danmakuEnabled,
+        bool linkedAudioAvailable,
+        bool linkedAudioEnabled,
+        bool linkedAudioBusy,
         string? skipLabel,
         bool hasPrev,
         bool hasNext)
@@ -287,6 +296,12 @@ internal sealed class FullscreenHudForm : Form
         _volumeSlider.SetVolume(muted ? 0 : volume);
         _speedButton.Text = $"{speed:0.##}×";
         _rotateButton.Text = rotation > 0 ? $"↻ {rotation}°" : "↻ 旋转";
+        _musicButton.Visible = linkedAudioAvailable;
+        if (linkedAudioAvailable)
+        {
+            _musicButton.Text = linkedAudioBusy ? "♪ 对齐中…" : linkedAudioEnabled ? "♪ 音乐原声" : "♪ 原声";
+            _musicButton.ForeColor = linkedAudioEnabled ? PlayerTheme.Accent : PlayerTheme.TextPrimary;
+        }
         _danmakuButton.ForeColor = danmakuEnabled ? PlayerTheme.Accent : PlayerTheme.TextPrimary;
         _danmakuButton.Text = danmakuEnabled ? "弹幕·开" : "弹幕";
         _skipButton.Visible = !string.IsNullOrEmpty(skipLabel);
@@ -342,18 +357,22 @@ internal sealed class PlaybackDetailsForm : Form
         Win32WindowEffects.SetRoundedCorners(Handle, true);
     }
 
-    public void UpdateDetails(MpvPlayer mpv, Rectangle anchorBounds)
+    public void UpdateDetails(MpvPlayer mpv, Rectangle anchorBounds, LinkedAudioSyncController? linkedAudio = null)
     {
         var hw = string.IsNullOrWhiteSpace(mpv.HwdecCurrent) || mpv.HwdecCurrent == "no" ? "软解" : mpv.HwdecCurrent.ToUpperInvariant();
         var fps = mpv.VideoFps > 0 ? $"{mpv.VideoFps:0.##} fps" : "—";
-        var sr = mpv.AudioSampleRate > 0 ? $"{mpv.AudioSampleRate} Hz" : "—";
+        var usingLinked = linkedAudio is { Active: true } && !string.IsNullOrWhiteSpace(linkedAudio.AudioCodec);
+        var audioCodec = usingLinked ? $"音乐原声 {linkedAudio!.AudioCodec}" : mpv.AudioCodec;
+        var audioCh = usingLinked && linkedAudio!.AudioChannels > 0 ? linkedAudio.AudioChannels : mpv.AudioChannels;
+        var audioSrVal = usingLinked && linkedAudio!.AudioSampleRate > 0 ? linkedAudio.AudioSampleRate : mpv.AudioSampleRate;
+        var sr = audioSrVal > 0 ? $"{audioSrVal} Hz" : "—";
         var subDelay = mpv.SubtitleDelay == 0 ? "0s" : $"{(mpv.SubtitleDelay > 0 ? "+" : "")}{mpv.SubtitleDelay:0.0}s";
         _body.Text =
             $"引擎    libmpv (D3D11)\n" +
             $"视频    {mpv.VideoWidth}×{mpv.VideoHeight} · {fps}\n" +
             $"解码    {mpv.VideoCodec}\n" +
             $"硬解    {hw} · 掉帧 {mpv.DroppedFrames}\n" +
-            $"音频    {mpv.AudioCodec} · {mpv.AudioChannels}ch · {sr}\n" +
+            $"音频    {audioCodec} · {audioCh}ch · {sr}\n" +
             $"字幕    偏移 {subDelay} · 大小 {Math.Round(mpv.SubtitleScale * 100)}%\n" +
             $"旋转    {mpv.Rotation}° · 倍速 {mpv.Speed:0.##}×";
 

@@ -9,18 +9,25 @@ internal sealed class TrayApplicationContext : ApplicationContext
 {
     private const string AutoStartRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AutoStartName = "OSM-Player";
+    private static readonly TimeSpan PeriodicCheckInterval = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan PlayTriggeredCooldown = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan FailedRetryCooldown = TimeSpan.FromMinutes(2);
 
     private readonly AppSettings _settings;
     private readonly PlayerForm _player;
     private readonly ServerRelayClient _relay;
     private readonly LocalApiServer _server;
     private readonly GitHubUpdater _updater;
+    private readonly UpdateToastForm _updateToast;
+    private readonly System.Windows.Forms.Timer _updateCheckTimer;
     private readonly NotifyIcon _trayIcon;
     private readonly Icon _icon;
     private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _autoStartItem;
     private readonly ToolStripMenuItem _updateItem;
     private UpdateReleaseInfo? _availableUpdate;
+    private string? _promptedTag;
+    private bool _checkingUpdate;
     private bool _updating;
 
     public TrayApplicationContext(AppSettings settings, string? smokeMedia, string? smokeReport, BridgeMessage? initialCommand = null)
@@ -34,6 +41,18 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _server.Start();
 
         _updater = new GitHubUpdater(settings);
+        _updateToast = new UpdateToastForm();
+        _updateToast.UpdateClicked += () => _ = OnUpdateMenuClickAsync();
+
+        _player.UpdateRequested += () => _ = OnUpdateMenuClickAsync();
+        _player.PlaybackStarted += OnPlaybackStarted;
+
+        _updateCheckTimer = new System.Windows.Forms.Timer
+        {
+            Interval = (int)PeriodicCheckInterval.TotalMilliseconds
+        };
+        _updateCheckTimer.Tick += (_, _) => _ = CheckUpdateSilentlyAsync(initialDelayMs: 0, allowRetry: false);
+
         _icon = BuildTrayIcon();
 
         _statusItem = new ToolStripMenuItem($"OSM 浮窗挂件 v{GitHubUpdater.CurrentVersion.ToString(3)}") { Enabled = false };
@@ -89,6 +108,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             if (_player.Visible) _player.Activate();
         };
+        _trayIcon.BalloonTipClicked += (_, _) =>
+        {
+            if (_availableUpdate != null && !_updating)
+                _ = OnUpdateMenuClickAsync();
+        };
 
         if (!string.IsNullOrWhiteSpace(smokeMedia))
         {
@@ -112,8 +136,25 @@ internal sealed class TrayApplicationContext : ApplicationContext
             UpdateTrayStatus();
 
             if (settings.AutoCheckUpdates)
-                _ = CheckUpdateSilentlyAsync();
+            {
+                _updateCheckTimer.Start();
+                _ = CheckUpdateSilentlyAsync(initialDelayMs: 4000, allowRetry: true);
+            }
         }
+    }
+
+    private void OnPlaybackStarted()
+    {
+        if (!_settings.AutoCheckUpdates || _updating || _checkingUpdate) return;
+        if (_availableUpdate != null)
+        {
+            _player.SetAvailableUpdate(_availableUpdate.TagName);
+            return;
+        }
+        var elapsed = DateTime.UtcNow - _updater.LastCheckUtc;
+        var cooldown = _updater.LastCheckSucceeded ? PlayTriggeredCooldown : FailedRetryCooldown;
+        if (elapsed >= cooldown)
+            _ = CheckUpdateSilentlyAsync(initialDelayMs: 1500, allowRetry: false);
     }
 
     private void UpdateTrayStatus()
@@ -123,17 +164,67 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _statusItem.Text = $"OSM 浮窗挂件 v{GitHubUpdater.CurrentVersion.ToString(3)}{suffix}";
     }
 
-    private async Task CheckUpdateSilentlyAsync()
+    private async Task CheckUpdateSilentlyAsync(int initialDelayMs, bool allowRetry)
     {
-        await Task.Delay(3000);
-        var release = await _updater.CheckForUpdateAsync();
-        if (release == null || _player.IsDisposed) return;
-        _availableUpdate = release;
-        _player.BeginInvoke(() =>
+        if (_checkingUpdate || _updating) return;
+        _checkingUpdate = true;
+        try
         {
-            _updateItem.Text = $"发现新版本 {release.TagName} · 点击自动更新";
-            _trayIcon.ShowBalloonTip(4000, "OSM 浮窗挂件有新版本", $"发现 {release.TagName}，右键托盘图标可一键更新并重启。", ToolTipIcon.Info);
-        });
+            if (initialDelayMs > 0)
+                await Task.Delay(initialDelayMs);
+
+            var retryDelays = allowRetry ? new[] { 0, 45_000, 120_000 } : new[] { 0 };
+            UpdateReleaseInfo? release = null;
+            for (var i = 0; i < retryDelays.Length; i++)
+            {
+                if (_player.IsDisposed || _updating) return;
+                if (retryDelays[i] > 0)
+                    await Task.Delay(retryDelays[i]);
+                if (_player.IsDisposed || _updating) return;
+
+                release = await _updater.CheckForUpdateAsync();
+                if (release != null || _updater.LastCheckSucceeded)
+                    break;
+            }
+
+            if (release == null || _player.IsDisposed) return;
+
+            _availableUpdate = release;
+            _player.BeginInvoke(() => NotifyAvailableUpdate(release));
+        }
+        catch
+        {
+            // Silent background check never crashes the tray host.
+        }
+        finally
+        {
+            _checkingUpdate = false;
+        }
+    }
+
+    private void NotifyAvailableUpdate(UpdateReleaseInfo release)
+    {
+        if (_player.IsDisposed) return;
+
+        _updateItem.Text = $"★ 发现新版本 {release.TagName} · 点击立即更新";
+        _updateItem.Font = new Font(_updateItem.Font, FontStyle.Bold);
+        var tipText = $"OSM 浮窗挂件 (新版本 {release.TagName} 可用)";
+        _trayIcon.Text = tipText.Length <= 63 ? tipText : tipText[..63];
+
+        _player.SetAvailableUpdate(release.TagName);
+
+        if (string.Equals(_promptedTag, release.TagName, StringComparison.OrdinalIgnoreCase))
+            return;
+        _promptedTag = release.TagName;
+
+        _trayIcon.ShowBalloonTip(
+            6000,
+            $"OSM 浮窗挂件发现新版本 {release.TagName}",
+            $"当前 v{GitHubUpdater.CurrentVersion.ToString(3)}，点击此提示或浮窗右上角按钮即可自动更新。",
+            ToolTipIcon.Info);
+
+        if (!_player.Visible)
+            _updateToast.ShowForRelease(release.TagName, GitHubUpdater.CurrentVersion);
     }
 
     private async Task OnUpdateMenuClickAsync()
@@ -142,6 +233,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _updating = true;
         try
         {
+            _updateToast.Hide();
             var release = _availableUpdate;
             if (release == null)
             {
@@ -150,20 +242,28 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 if (release == null)
                 {
                     _updateItem.Text = "检查更新 (GitHub)";
-                    _trayIcon.ShowBalloonTip(3000, "OSM 浮窗挂件", "当前已是最新版本，或暂时无法连接 GitHub（支持从发布页手动安装）。", ToolTipIcon.Info);
+                    var msg = _updater.LastCheckSucceeded
+                        ? $"当前 v{GitHubUpdater.CurrentVersion.ToString(3)} 已是最新版本。"
+                        : $"暂时无法连接 GitHub（{_updater.LastError ?? "网络超时"}），支持从发布页手动安装。";
+                    _trayIcon.ShowBalloonTip(3500, "OSM 浮窗挂件", msg, ToolTipIcon.Info);
                     return;
                 }
                 _availableUpdate = release;
             }
 
             _updateItem.Text = $"正在下载 {release.TagName}…";
+            _player.SetUpdateDownloading(release.TagName);
             await _updater.DownloadAndApplyUpdateAsync(release);
             ExitThread();
         }
         catch (Exception ex)
         {
-            _updateItem.Text = "检查更新 (GitHub)";
-            _trayIcon.ShowBalloonTip(4000, "自动更新失败", $"{ex.Message} 可点击「打开发布页」手动更新。", ToolTipIcon.Warning);
+            _updateItem.Text = _availableUpdate != null
+                ? $"★ 发现新版本 {_availableUpdate.TagName} · 重试更新"
+                : "检查更新 (GitHub)";
+            if (_availableUpdate != null)
+                _player.SetAvailableUpdate(_availableUpdate.TagName);
+            _trayIcon.ShowBalloonTip(4500, "自动更新失败", $"{ex.Message} 可点击「打开发布页」手动更新。", ToolTipIcon.Warning);
         }
         finally
         {
@@ -190,7 +290,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
             && pnaVals.Contains("true");
 
         var healthJson = await http.GetStringAsync("/health");
-        var healthOk = healthJson.Contains("\"libmpv\"", StringComparison.Ordinal);
+        var healthOk = healthJson.Contains("\"libmpv\"", StringComparison.Ordinal)
+            && healthJson.Contains(GitHubUpdater.CurrentVersion.ToString(3), StringComparison.Ordinal);
+
+        // Verify updater version & redirect parser
+        var updaterParserOk = GitHubUpdater.ExtractTagFromRedirect("https://github.com/hbq0405/OSM-Player/releases/tag/v0.2.0") == "v0.2.0"
+            && GitHubUpdater.TryParseNewerVersion("v9.9.9", GitHubUpdater.CurrentVersion, out _)
+            && !GitHubUpdater.TryParseNewerVersion($"v{GitHubUpdater.CurrentVersion.ToString(3)}", GitHubUpdater.CurrentVersion, out _);
 
         var playBody = JsonSerializer.Serialize(new BridgeMessage
         {
@@ -206,6 +312,27 @@ internal sealed class TrayApplicationContext : ApplicationContext
         using var playRes = await http.PostAsync("/play", new StringContent(playBody, System.Text.Encoding.UTF8, "application/json"));
         var playOk = playRes.IsSuccessStatusCode;
 
+        // Also exercise linkedAudio command when OSM_SMOKE_LINKED_AUDIO is set
+        var linkedAudioPath = Environment.GetEnvironmentVariable("OSM_SMOKE_LINKED_AUDIO");
+        var linkedAudioTested = false;
+        var linkedAudioActiveSeen = false;
+        if (!string.IsNullOrWhiteSpace(linkedAudioPath) && File.Exists(linkedAudioPath))
+        {
+            var laBody = JsonSerializer.Serialize(new BridgeMessage
+            {
+                Type = "linkedAudio",
+                SessionId = "smoke-http-1",
+                LinkedAudioAvailable = true,
+                LinkedAudioEnabled = true,
+                LinkedAudioStatus = "ready",
+                Url = Path.GetFullPath(linkedAudioPath),
+                LinkedAudioSharedTimeline = true,
+                Notice = "已切换至音乐原声"
+            });
+            using var laRes = await http.PostAsync("/command", new StringContent(laBody, System.Text.Encoding.UTF8, "application/json"));
+            linkedAudioTested = laRes.IsSuccessStatusCode;
+        }
+
         double maxTime = 0;
         string hwdec = "", videoCodec = "", audioCodec = "";
         int videoW = 0, videoH = 0, audioCh = 0;
@@ -219,6 +346,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
             using var doc = JsonDocument.Parse(stateJson);
             var st = doc.RootElement.GetProperty("state");
             maxTime = Math.Max(maxTime, st.GetProperty("currentTime").GetDouble());
+            if (st.TryGetProperty("linkedAudioActive", out var laProp) && laProp.GetBoolean())
+                linkedAudioActiveSeen = true;
+
             var engine = _player.Engine;
             if (engine != null)
             {
@@ -230,7 +360,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 if (engine.AudioChannels > 0) audioCh = engine.AudioChannels;
             }
 
-            if (maxTime >= 0.6 && videoW > 0 && audioCh > 0)
+            var linkedReady = !linkedAudioTested || linkedAudioActiveSeen;
+            if (maxTime >= 0.8 && videoW > 0 && audioCh > 0 && linkedReady)
             {
                 visible = _player.Visible;
                 topMost = _player.TopMost;
@@ -255,14 +386,22 @@ internal sealed class TrayApplicationContext : ApplicationContext
             new StringContent("{\"type\":\"stop\",\"sessionId\":\"smoke-http-1\"}", System.Text.Encoding.UTF8, "application/json"));
         var stopOk = stopRes.IsSuccessStatusCode && !_player.Visible;
 
+        var ok = pnaAllowed && healthOk && updaterParserOk && playOk && stopOk
+            && maxTime >= 0.8 && videoW > 0 && audioCh > 0 && visible && topMost && framelessMini
+            && trueFullscreenVideo100Pct && returnedMini
+            && (!linkedAudioTested || linkedAudioActiveSeen);
+
         var report = new
         {
-            ok = pnaAllowed && healthOk && playOk && stopOk && maxTime >= 0.6 && videoW > 0 && audioCh > 0 && visible && topMost && framelessMini && trueFullscreenVideo100Pct && returnedMini,
+            ok,
             elapsedMs = (int)(DateTime.UtcNow - started).TotalMilliseconds,
             pnaAllowed,
             healthOk,
+            updaterParserOk,
             playOk,
             stopOk,
+            linkedAudioTested,
+            linkedAudioActiveSeen,
             maxTime = Math.Round(maxTime, 3),
             videoCodec,
             audioCodec,
@@ -329,6 +468,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     protected override void ExitThreadCore()
     {
+        _updateCheckTimer.Stop();
+        _updateCheckTimer.Dispose();
+        _updateToast.Dispose();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
         _updater.Dispose();

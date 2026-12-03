@@ -87,7 +87,7 @@ internal sealed class LocalApiServer : IDisposable
                     ok = true,
                     engine = "libmpv",
                     platform = "windows",
-                    version = "0.1.0",
+                    version = GitHubUpdater.CurrentVersion.ToString(3),
                     playing
                 });
                 return;

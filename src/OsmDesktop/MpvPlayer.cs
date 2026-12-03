@@ -15,6 +15,9 @@ internal sealed class MpvPlayer : IDisposable
     public double Duration { get; private set; }
     public bool Paused { get; private set; }
     public bool Buffering { get; private set; }
+    public bool Seeking { get; private set; }
+    public bool FileIsLoaded { get; private set; }
+    public bool EofReached { get; private set; }
     public double Volume { get; private set; } = 100;
     public bool Muted { get; private set; }
     public double Speed { get; private set; } = 1.0;
@@ -52,9 +55,9 @@ internal sealed class MpvPlayer : IDisposable
         try { File.AppendAllText(LogPath, $"{DateTime.Now:HH:mm:ss.fff} {msg}{Environment.NewLine}"); } catch { }
     }
 
-    public MpvPlayer(nint windowHandle, bool allowInsecureTls = true, double initialVolume = 100)
+    public MpvPlayer(nint windowHandle, bool allowInsecureTls = true, double initialVolume = 100, bool audioOnly = false)
     {
-        Log($"ctor start wid={windowHandle}");
+        Log($"ctor start wid={windowHandle} audioOnly={audioOnly}");
         MpvInterop.EnsureInitialized();
         Log("EnsureInitialized ok");
 
@@ -63,27 +66,36 @@ internal sealed class MpvPlayer : IDisposable
         if (_handle == 0)
             throw new InvalidOperationException("无法创建 libmpv 实例（mpv_create 返回空指针）");
 
-        SetOption("wid", windowHandle.ToInt64().ToString(CultureInfo.InvariantCulture));
-        SetOption("vo", "gpu");
-        SetOption("gpu-api", "d3d11");
-        SetOption("hwdec", "auto-safe");
-        SetOption("tone-mapping", "auto");
+        if (audioOnly)
+        {
+            SetOption("vo", "null");
+            SetOption("vid", "no");
+        }
+        else
+        {
+            SetOption("wid", windowHandle.ToInt64().ToString(CultureInfo.InvariantCulture));
+            SetOption("vo", "gpu");
+            SetOption("gpu-api", "d3d11");
+            SetOption("hwdec", "auto-safe");
+            SetOption("tone-mapping", "auto");
+            SetOption("sub-auto", "no");
+            SetOption("sub-font-size", "46");
+            SetOption("osd-font-size", "26");
+            SetOption("osd-duration", "1600");
+        }
+
         SetOption("keep-open", "yes");
         SetOption("osc", "no");
         SetOption("osd-bar", "no");
-        SetOption("osd-font-size", "26");
-        SetOption("osd-duration", "1600");
         SetOption("input-default-bindings", "no");
         SetOption("input-vo-keyboard", "no");
         SetOption("cursor-autohide", "no");
         SetOption("cache", "yes");
-        SetOption("demuxer-max-bytes", "256MiB");
-        SetOption("demuxer-max-back-bytes", "64MiB");
+        SetOption("demuxer-max-bytes", audioOnly ? "64MiB" : "256MiB");
+        SetOption("demuxer-max-back-bytes", audioOnly ? "32MiB" : "64MiB");
         SetOption("demuxer-readahead-secs", "60");
         SetOption("network-timeout", "20");
         SetOption("audio-channels", "auto-safe");
-        SetOption("sub-auto", "no");
-        SetOption("sub-font-size", "46");
         SetOption("tls-verify", allowInsecureTls ? "no" : "yes");
         SetOption("volume", Math.Clamp(initialVolume, 0, 150).ToString("0", CultureInfo.InvariantCulture));
         SetOption("volume-max", "150");
@@ -106,25 +118,30 @@ internal sealed class MpvPlayer : IDisposable
         Observe("duration", MpvInterop.MpvFormatDouble);
         Observe("pause", MpvInterop.MpvFormatFlag);
         Observe("paused-for-cache", MpvInterop.MpvFormatFlag);
+        Observe("seeking", MpvInterop.MpvFormatFlag);
         Observe("eof-reached", MpvInterop.MpvFormatFlag);
         Observe("volume", MpvInterop.MpvFormatDouble);
         Observe("mute", MpvInterop.MpvFormatFlag);
         Observe("speed", MpvInterop.MpvFormatDouble);
-        Observe("video-rotate", MpvInterop.MpvFormatInt64);
-        Observe("sub-delay", MpvInterop.MpvFormatDouble);
-        Observe("sub-scale", MpvInterop.MpvFormatDouble);
-        Observe("aid", MpvInterop.MpvFormatString);
-        Observe("sid", MpvInterop.MpvFormatString);
-        Observe("hwdec-current", MpvInterop.MpvFormatString);
-        Observe("video-codec", MpvInterop.MpvFormatString);
         Observe("audio-codec-name", MpvInterop.MpvFormatString);
-        Observe("video-params/w", MpvInterop.MpvFormatInt64);
-        Observe("video-params/h", MpvInterop.MpvFormatInt64);
-        Observe("estimated-vf-fps", MpvInterop.MpvFormatDouble);
-        Observe("frame-drop-count", MpvInterop.MpvFormatInt64);
         Observe("audio-params/channel-count", MpvInterop.MpvFormatInt64);
         Observe("audio-params/samplerate", MpvInterop.MpvFormatInt64);
-        Observe("track-list/count", MpvInterop.MpvFormatInt64);
+
+        if (!audioOnly)
+        {
+            Observe("video-rotate", MpvInterop.MpvFormatInt64);
+            Observe("sub-delay", MpvInterop.MpvFormatDouble);
+            Observe("sub-scale", MpvInterop.MpvFormatDouble);
+            Observe("aid", MpvInterop.MpvFormatString);
+            Observe("sid", MpvInterop.MpvFormatString);
+            Observe("hwdec-current", MpvInterop.MpvFormatString);
+            Observe("video-codec", MpvInterop.MpvFormatString);
+            Observe("video-params/w", MpvInterop.MpvFormatInt64);
+            Observe("video-params/h", MpvInterop.MpvFormatInt64);
+            Observe("estimated-vf-fps", MpvInterop.MpvFormatDouble);
+            Observe("frame-drop-count", MpvInterop.MpvFormatInt64);
+            Observe("track-list/count", MpvInterop.MpvFormatInt64);
+        }
 
         _eventThread = new Thread(EventLoop)
         {
@@ -153,6 +170,9 @@ internal sealed class MpvPlayer : IDisposable
             if (_handle == 0 || _disposing) return;
             Interlocked.Increment(ref _fileGeneration);
             _eofFiredForCurrentFile = false;
+            FileIsLoaded = false;
+            EofReached = false;
+            Seeking = false;
             CurrentTime = Math.Max(0, startTime);
             Duration = 0;
             Buffering = true;
@@ -196,6 +216,9 @@ internal sealed class MpvPlayer : IDisposable
         {
             if (_handle == 0 || _disposing) return;
             _eofFiredForCurrentFile = false;
+            FileIsLoaded = false;
+            EofReached = false;
+            Seeking = false;
             Buffering = false;
             Paused = true;
             CommandAsyncLocked("stop");
@@ -234,6 +257,28 @@ internal sealed class MpvPlayer : IDisposable
             CommandAsyncLocked("seek", deltaSeconds.ToString("0.###", CultureInfo.InvariantCulture), "relative");
         }
         ShowOsd(deltaSeconds >= 0 ? $"快进 {deltaSeconds:0} 秒" : $"快退 {Math.Abs(deltaSeconds):0} 秒");
+    }
+
+    public void SetVolumeSilent(double volume, bool muted)
+    {
+        var clamped = Math.Clamp(volume, 0, 150);
+        lock (_lock)
+        {
+            if (_handle == 0 || _disposing) return;
+            SetPropertyDoubleLocked("volume", clamped);
+            SetPropertyFlagLocked("mute", muted);
+        }
+    }
+
+    public void SetSpeedSilent(double speed)
+    {
+        var clamped = Math.Clamp(speed, 0.25, 4.0);
+        lock (_lock)
+        {
+            if (_handle == 0 || _disposing) return;
+            SetPropertyDoubleLocked("speed", clamped);
+        }
+        Speed = clamped;
     }
 
     public void SetVolume(double volume)
@@ -489,6 +534,8 @@ internal sealed class MpvPlayer : IDisposable
 
                 case MpvInterop.MpvEventFileLoaded:
                     Buffering = false;
+                    FileIsLoaded = true;
+                    EofReached = false;
                     RefreshTracks();
                     FileLoaded?.Invoke();
                     StateChanged?.Invoke();
@@ -539,8 +586,12 @@ internal sealed class MpvPlayer : IDisposable
             case "paused-for-cache" when prop.Format == MpvInterop.MpvFormatFlag && prop.Data != 0:
                 Buffering = Marshal.ReadInt32(prop.Data) != 0;
                 break;
+            case "seeking" when prop.Format == MpvInterop.MpvFormatFlag && prop.Data != 0:
+                Seeking = Marshal.ReadInt32(prop.Data) != 0;
+                break;
             case "eof-reached" when prop.Format == MpvInterop.MpvFormatFlag && prop.Data != 0:
-                if (Marshal.ReadInt32(prop.Data) != 0 && !_eofFiredForCurrentFile)
+                EofReached = Marshal.ReadInt32(prop.Data) != 0;
+                if (EofReached && !_eofFiredForCurrentFile)
                 {
                     _eofFiredForCurrentFile = true;
                     PlaybackEnded?.Invoke();

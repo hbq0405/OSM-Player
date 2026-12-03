@@ -99,6 +99,24 @@ internal sealed class BridgeMessage
 
     [JsonPropertyName("serverUrl")]
     public string? ServerUrl { get; set; }
+
+    [JsonPropertyName("linkedAudioAvailable")]
+    public bool? LinkedAudioAvailable { get; set; }
+
+    [JsonPropertyName("linkedAudioEnabled")]
+    public bool? LinkedAudioEnabled { get; set; }
+
+    [JsonPropertyName("linkedAudioStatus")]
+    public string? LinkedAudioStatus { get; set; }
+
+    [JsonPropertyName("linkedAudioSharedTimeline")]
+    public bool? LinkedAudioSharedTimeline { get; set; }
+
+    [JsonPropertyName("linkedAudioSegments")]
+    public List<double[]>? LinkedAudioSegments { get; set; }
+
+    [JsonPropertyName("notice")]
+    public string? Notice { get; set; }
 }
 
 internal sealed class ChapterRegion
@@ -231,6 +249,15 @@ internal sealed class PlayerSnapshot
 
     [JsonPropertyName("audioCodec")]
     public string AudioCodec { get; set; } = "";
+
+    [JsonPropertyName("linkedAudioAvailable")]
+    public bool LinkedAudioAvailable { get; set; }
+
+    [JsonPropertyName("linkedAudioEnabled")]
+    public bool LinkedAudioEnabled { get; set; }
+
+    [JsonPropertyName("linkedAudioActive")]
+    public bool LinkedAudioActive { get; set; }
 
     [JsonPropertyName("error")]
     public string? Error { get; set; }
