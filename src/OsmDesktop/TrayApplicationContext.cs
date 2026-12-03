@@ -299,7 +299,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private async Task RunSmokeAsync(string mediaPath, string? reportPath)
     {
         var started = DateTime.UtcNow;
-        var fullPath = Path.GetFullPath(mediaPath);
+        var isHttpUrl = mediaPath.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || mediaPath.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        var targetUrl = isHttpUrl ? mediaPath : Path.GetFullPath(mediaPath);
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_settings.ListenPort}/") };
 
         using var preflightReq = new HttpRequestMessage(HttpMethod.Options, "/play");
@@ -323,8 +325,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
             Type = "play",
             SessionId = "smoke-http-1",
             ItemId = "smoke-item",
-            Title = Path.GetFileName(fullPath),
-            Url = fullPath,
+            Title = isHttpUrl ? "Smoke Stream" : Path.GetFileName(targetUrl),
+            Url = targetUrl,
+            Headers = isHttpUrl ? new Dictionary<string, string> { ["X-Emby-Token"] = "smoke-secret-tok" } : null,
             StartTime = 0,
             HasPrev = false,
             HasNext = false
@@ -358,7 +361,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
         int videoW = 0, videoH = 0, audioCh = 0;
         bool visible = false, topMost = false, framelessMini = false, aspectMatched = false, trueFullscreenVideo100Pct = false, returnedMini = false;
 
-        var deadline = DateTime.UtcNow.AddSeconds(8);
+        bool blurayDiscLoaded = false;
+        int blurayPlaylistCount = 0, blurayChapterCount = 0;
+        string blurayMainPlaylist = "";
+
+        var deadline = DateTime.UtcNow.AddSeconds(12);
         while (DateTime.UtcNow < deadline)
         {
             await Task.Delay(150);
@@ -368,6 +375,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
             maxTime = Math.Max(maxTime, st.GetProperty("currentTime").GetDouble());
             if (st.TryGetProperty("linkedAudioActive", out var laProp) && laProp.GetBoolean())
                 linkedAudioActiveSeen = true;
+
+            if (_player.ActiveBlurayDisc != null)
+            {
+                blurayDiscLoaded = true;
+                blurayPlaylistCount = _player.ActiveBlurayDisc.MenuPlaylists.Count;
+                blurayMainPlaylist = _player.ActiveBlurayPlaylist?.FileName ?? "";
+                blurayChapterCount = _player.ActiveBlurayPlaylist?.Chapters.Count ?? 0;
+            }
 
             var engine = _player.Engine;
             if (engine != null)
@@ -445,7 +460,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
             topMost,
             framelessMini,
             trueFullscreenVideo100Pct,
-            returnedMini
+            returnedMini,
+            blurayDiscLoaded,
+            blurayPlaylistCount,
+            blurayMainPlaylist,
+            blurayChapterCount
         };
 
         if (!string.IsNullOrWhiteSpace(reportPath))

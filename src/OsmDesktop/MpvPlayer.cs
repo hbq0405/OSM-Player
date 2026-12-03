@@ -9,6 +9,7 @@ internal sealed class MpvPlayer : IDisposable
     private readonly object _lock = new();
     private nint _handle;
     private Thread? _eventThread;
+    private MpvBlurayStreamRegistry? _blurayStreams;
     private volatile bool _disposing;
 
     public double CurrentTime { get; private set; }
@@ -133,6 +134,13 @@ internal sealed class MpvPlayer : IDisposable
         }
 
         Volume = Math.Clamp(initialVolume, 0, 150);
+
+        if (!audioOnly)
+        {
+            _blurayStreams = new MpvBlurayStreamRegistry();
+            var rc = _blurayStreams.RegisterOn(_handle);
+            Log($"mpv_stream_cb_add_ro(osmbd)={rc}");
+        }
 
         Observe("time-pos", MpvInterop.MpvFormatDouble);
         Observe("duration", MpvInterop.MpvFormatDouble);
@@ -717,5 +725,7 @@ internal sealed class MpvPlayer : IDisposable
                 try { MpvInterop.mpv_terminate_destroy(toDestroy); } catch { }
             }
         }
+        _blurayStreams?.Dispose();
+        _blurayStreams = null;
     }
 }

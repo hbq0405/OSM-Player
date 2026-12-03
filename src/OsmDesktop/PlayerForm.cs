@@ -45,6 +45,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private readonly CinemaOverlayForm _overlay;
     private readonly BufferingOverlayForm _bufferingOverlay;
     private readonly PlaybackDetailsForm _detailsForm;
+    private readonly BlurayMenuForm _blurayMenuForm;
     private readonly HttpClient _logoHttp;
     private readonly System.Windows.Forms.Timer _uiTimer;
     private readonly System.Windows.Forms.Timer _linkedSyncTimer;
@@ -53,6 +54,11 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     private MpvPlayer? _mpv;
     private BridgeMessage? _activePlay;
+    private BlurayDisc? _blurayDisc;
+    private BlurayPlaylist? _activeBlurayPlaylist;
+    private CancellationTokenSource? _blurayOpenCts;
+    private long _blurayGeneration;
+    private bool _blurayLoading;
     private string _titleText = "OSM 硬解浮窗";
     private string _subtitleText = "";
     private string _currentLogoUrl = "";
@@ -93,6 +99,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
     public bool IsPlayingActive => _activePlay != null && Visible;
     public bool IsOverlayVisible => _overlay.Visible;
     public MpvPlayer? Engine => _mpv;
+    public BlurayDisc? ActiveBlurayDisc => _blurayDisc;
+    public BlurayPlaylist? ActiveBlurayPlaylist => _activeBlurayPlaylist;
     public int LinkedAudioHardSeekCount => _linkedAudio.HardSeekCount;
     public Rectangle VideoHostBounds => _videoHost.Bounds;
 
@@ -160,6 +168,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _overlay.SubtitleMenuRequested += ShowSubtitleMenu;
         _overlay.AudioMenuRequested += ShowAudioMenu;
         _overlay.SettingsMenuRequested += ShowSettingsMenu;
+        _overlay.BlurayMenuClicked += ToggleBlurayMenu;
         _overlay.SkipClicked += SkipActiveChapter;
         _overlay.UpdateClicked += () => UpdateRequested?.Invoke();
         _overlay.UpdateDismissed += () =>
@@ -201,6 +210,35 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
         _bufferingOverlay = new BufferingOverlayForm();
         _detailsForm = new PlaybackDetailsForm();
+        _blurayMenuForm = new BlurayMenuForm();
+        _blurayMenuForm.PlaylistSelected += SwitchBlurayPlaylist;
+        _blurayMenuForm.ChapterSelected += ch =>
+        {
+            if (_mpv == null) return;
+            _mpv.SeekAbsolute(ch.StartSeconds);
+            _mpv.ShowOsd($"跳转至 {ch.Title}");
+            WakeOverlay();
+        };
+        _blurayMenuForm.AudioTrackSelected += aid =>
+        {
+            if (_mpv == null) return;
+            _mpv.SetAudioTrack(aid);
+            _mpv.RefreshTracks();
+            PushOverlayState();
+        };
+        _blurayMenuForm.SubtitleTrackSelected += sid =>
+        {
+            if (_mpv == null) return;
+            _mpv.SetSubtitleTrack(sid);
+            _mpv.RefreshTracks();
+            PushOverlayState();
+        };
+        _blurayMenuForm.MenuClosed += () =>
+        {
+            _menuOpen = false;
+            PushOverlayState();
+            WakeOverlay();
+        };
 
         var logoHandler = new HttpClientHandler();
         if (settings.AllowInsecureTls)
@@ -399,6 +437,13 @@ internal sealed class PlayerForm : Form, IMessageFilter
             case Keys.D:
                 e.Handled = true;
                 ToggleDanmaku();
+                break;
+            case Keys.B:
+                if (_blurayDisc != null)
+                {
+                    e.Handled = true;
+                    ToggleBlurayMenu();
+                }
                 break;
             case Keys.R:
                 e.Handled = true;
@@ -601,8 +646,18 @@ internal sealed class PlayerForm : Form, IMessageFilter
         }
 
         _linkedAudio.Reset(_mpv, _masterVolume, _masterMuted);
+        _blurayMenuForm.HideMenu();
+        CloseBlurayDisc();
         _reporter.Begin(command);
-        _mpv!.Load(command.Url!, command.Headers, command.StartTime, command.Rate, command.UserAgent);
+        if (IsBlurayIsoCommand(command))
+        {
+            ShowBufferingSpinner("正在解析蓝光原盘目录…");
+            StartBlurayOpen(command);
+        }
+        else
+        {
+            _mpv!.Load(command.Url!, command.Headers, command.StartTime, command.Rate, command.UserAgent);
+        }
         _danmaku.Attach(_mpv!, command);
         PushOverlayState();
         WakeOverlay();
@@ -710,6 +765,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _reporter.Stop(pos, dur, completed: false);
         _danmaku.Reset();
         _linkedAudio.Reset(_mpv, _masterVolume, _masterMuted);
+        _blurayMenuForm.HideMenu();
+        CloseBlurayDisc();
         _uiTimer.Stop();
         _linkedSyncTimer.Stop();
         _hideOverlayTimer.Stop();
@@ -754,6 +811,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _bufferingOverlay.Dispose();
         _overlay.Dispose();
         _detailsForm.Dispose();
+        _blurayMenuForm.Dispose();
+        CloseBlurayDisc();
         _logoHttp.Dispose();
         _mpv?.Dispose();
         _mpv = null;
@@ -800,6 +859,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private void MinimizeToTaskbar()
     {
         if (_isFullscreen) SetFullscreen(false);
+        _blurayMenuForm.HideMenu();
         _overlay.HideImmediate();
         _bufferingOverlay.HideLoading();
         ShowInTaskbar = true;
@@ -882,6 +942,144 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _hideOverlayTimer.Stop();
         if (!(_mpv?.Paused ?? false) && !_menuOpen)
             _hideOverlayTimer.Start();
+    }
+
+    private static bool IsBlurayIsoCommand(BridgeMessage command)
+    {
+        if (command.IsBlurayIso == true) return true;
+        var container = (command.Container ?? "").Trim();
+        if (container.Equals("iso", StringComparison.OrdinalIgnoreCase) ||
+            container.Equals("bluray", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var url = (command.Url ?? "").Trim();
+        if (string.IsNullOrEmpty(url)) return false;
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return uri.AbsolutePath.EndsWith(".iso", StringComparison.OrdinalIgnoreCase);
+        return url.EndsWith(".iso", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void StartBlurayOpen(BridgeMessage command)
+    {
+        var gen = Interlocked.Increment(ref _blurayGeneration);
+        var cts = new CancellationTokenSource();
+        _blurayOpenCts = cts;
+        _blurayLoading = true;
+        var url = command.Url ?? "";
+        var headers = command.Headers;
+        var ua = command.UserAgent;
+        var preferredPlaylist = command.BlurayPlaylist;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var disc = BlurayDisc.Open(url, headers, ua, _settings.AllowInsecureTls, preferredPlaylist, cts.Token);
+                SafeBeginInvoke(() =>
+                {
+                    if (Volatile.Read(ref _blurayGeneration) != gen || _closingApp || _activePlay != command)
+                    {
+                        disc.Dispose();
+                        return;
+                    }
+                    _blurayLoading = false;
+                    _blurayDisc = disc;
+                    _activeBlurayPlaylist = disc.MainPlaylist;
+                    MpvBlurayStreamRegistry.RegisterDisc(disc);
+
+                    if (_fallbackDuration <= 0 && disc.MainPlaylist.DurationSeconds > 0)
+                        _fallbackDuration = disc.MainPlaylist.DurationSeconds;
+
+                    var mpvUrl = disc.BuildMpvUrl(disc.MainPlaylist);
+                    _mpv?.Load(mpvUrl, headers: null, command.StartTime, command.Rate, command.UserAgent);
+                    PushOverlayState();
+                    WakeOverlay();
+                });
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled because user switched media or closed player.
+            }
+            catch (Exception ex)
+            {
+                SafeBeginInvoke(() =>
+                {
+                    if (Volatile.Read(ref _blurayGeneration) != gen || _closingApp) return;
+                    _blurayLoading = false;
+                    OnPlaybackError($"蓝光原盘加载失败：{ex.Message}");
+                });
+            }
+        });
+    }
+
+    private void SwitchBlurayPlaylist(BlurayPlaylist playlist)
+    {
+        if (_blurayDisc == null || _mpv == null) return;
+        _activeBlurayPlaylist = playlist;
+        if (playlist.DurationSeconds > 0) _fallbackDuration = playlist.DurationSeconds;
+        _lastError = null;
+        ShowOverlay(null);
+        ShowBufferingSpinner($"正在切换至 {playlist.FileName} ({playlist.CategoryLabel})…");
+        var mpvUrl = _blurayDisc.BuildMpvUrl(playlist);
+        _mpv.Load(mpvUrl, headers: null, startTime: 0, speed: _mpv.Speed, userAgent: _activePlay?.UserAgent);
+        _mpv.ShowOsd($"原盘标题：{playlist.FileName} ({playlist.CategoryLabel})");
+        PushOverlayState();
+        WakeOverlay();
+    }
+
+    private void ToggleBlurayMenu()
+    {
+        if (_blurayDisc == null || _activeBlurayPlaylist == null) return;
+        if (_blurayMenuForm.Visible)
+        {
+            _blurayMenuForm.HideMenu();
+            return;
+        }
+        _menuOpen = true;
+        _hideOverlayTimer.Stop();
+        var hostBounds = _isFullscreen ? Screen.FromControl(this).Bounds : Bounds;
+        _blurayMenuForm.ShowForDisc(this, hostBounds, _blurayDisc, _activeBlurayPlaylist, _mpv, _mpv?.CurrentTime ?? 0, _titleText);
+        PushOverlayState();
+    }
+
+    private void CloseBlurayDisc()
+    {
+        Interlocked.Increment(ref _blurayGeneration);
+        _blurayLoading = false;
+        try { _blurayOpenCts?.Cancel(); } catch { }
+        try { _blurayOpenCts?.Dispose(); } catch { }
+        _blurayOpenCts = null;
+
+        var old = _blurayDisc;
+        _blurayDisc = null;
+        _activeBlurayPlaylist = null;
+        if (old != null)
+        {
+            MpvBlurayStreamRegistry.UnregisterDisc(old.DiscId);
+            try { old.Dispose(); } catch { }
+        }
+    }
+
+    private string FormatBlurayAwareAudioLabel(MpvTrackInfo track, int ordinal)
+    {
+        if (_activeBlurayPlaylist != null && ordinal >= 0 && ordinal < _activeBlurayPlaylist.AudioStreams.Count)
+        {
+            var bd = _activeBlurayPlaylist.AudioStreams[ordinal];
+            if (string.IsNullOrWhiteSpace(track.Title) && string.IsNullOrWhiteSpace(track.Lang))
+                return bd.FormatLabel(ordinal);
+        }
+        return track.DisplayLabel();
+    }
+
+    private string FormatBlurayAwareSubtitleLabel(MpvTrackInfo track, int embeddedOrdinal)
+    {
+        if (!track.External && _activeBlurayPlaylist != null && embeddedOrdinal >= 0 && embeddedOrdinal < _activeBlurayPlaylist.SubtitleStreams.Count)
+        {
+            var bd = _activeBlurayPlaylist.SubtitleStreams[embeddedOrdinal];
+            if (string.IsNullOrWhiteSpace(track.Title) && string.IsNullOrWhiteSpace(track.Lang))
+                return bd.FormatLabel(embeddedOrdinal);
+        }
+        return track.DisplayLabel();
     }
 
     private void ToggleDetails()
@@ -974,7 +1172,9 @@ internal sealed class PlayerForm : Form, IMessageFilter
         if (_lastError == null)
         {
             ShowOverlay(null);
-            if (_mpv.Buffering)
+            if (_blurayLoading)
+                ShowBufferingSpinner("正在解析蓝光原盘目录…");
+            else if (_mpv.Buffering)
                 ShowBufferingSpinner(_mpv.FileIsLoaded ? "正在缓冲…" : "正在加载硬解播放…");
             else
                 _bufferingOverlay.HideLoading();
@@ -1009,7 +1209,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             Position = pos,
             Duration = dur,
             Paused = _mpv?.Paused ?? false,
-            Buffering = _mpv?.Buffering ?? false,
+            Buffering = _blurayLoading || (_mpv?.Buffering ?? false),
             HasError = _lastError != null,
             Muted = _masterMuted,
             Volume = _masterVolume,
@@ -1023,11 +1223,14 @@ internal sealed class PlayerForm : Form, IMessageFilter
             LinkedAudioAvailable = _linkedAudio.Available,
             LinkedAudioEnabled = _linkedAudio.Enabled,
             LinkedAudioBusy = _linkedAudio.Busy,
+            IsBlurayDisc = _blurayDisc != null,
+            BlurayMenuOpen = _blurayMenuForm.Visible,
             SkipLabel = skipLabel,
             CacheSpeedBytesPerSec = _mpv?.CacheSpeedBytesPerSec ?? 0,
             AvailableUpdateTag = showUpdate ? _availableUpdateTag : null,
             UpdateDownloading = _updateDownloading,
-            Chapters = _chapters
+            Chapters = _chapters,
+            BlurayChapters = _activeBlurayPlaylist?.Chapters ?? (IReadOnlyList<BlurayChapter>)Array.Empty<BlurayChapter>()
         });
     }
 
@@ -1217,6 +1420,13 @@ internal sealed class PlayerForm : Form, IMessageFilter
         PopulateDanmakuItems(danmakuSub.DropDownItems);
         menu.Items.Add(danmakuSub);
 
+        if (_blurayDisc != null)
+        {
+            var bdItem = new ToolStripMenuItem("蓝光原盘菜单 (B)") { Checked = _blurayMenuForm.Visible };
+            bdItem.Click += (_, _) => ToggleBlurayMenu();
+            menu.Items.Add(bdItem);
+        }
+
         var rotateItem = new ToolStripMenuItem($"顺时针旋转 90°（当前 {_mpv.Rotation}°）");
         rotateItem.Click += (_, _) => _mpv.Rotate90();
         menu.Items.Add(rotateItem);
@@ -1361,9 +1571,11 @@ internal sealed class PlayerForm : Form, IMessageFilter
             items.Add(new ToolStripMenuItem("暂无可用音轨") { Enabled = false });
             return;
         }
-        foreach (var track in tracks)
+        for (var i = 0; i < tracks.Count; i++)
         {
-            var item = new ToolStripMenuItem(track.DisplayLabel()) { Checked = track.Selected && !_linkedAudio.Enabled };
+            var track = tracks[i];
+            var displayLabel = FormatBlurayAwareAudioLabel(track, i);
+            var item = new ToolStripMenuItem(displayLabel) { Checked = track.Selected && !_linkedAudio.Enabled };
             var id = track.Id.ToString();
             item.Click += (_, _) =>
             {
@@ -1375,7 +1587,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
                         ActionRequested?.Invoke("linkedAudioDisable", _activePlay.SessionId);
                 }
                 _mpv.SetAudioTrack(id);
-                _mpv.ShowOsd($"音轨：{track.DisplayLabel()}");
+                _mpv.ShowOsd($"音轨：{displayLabel}");
             };
             items.Add(item);
         }
@@ -1405,14 +1617,16 @@ internal sealed class PlayerForm : Form, IMessageFilter
         };
         items.Add(offItem);
 
+        var embeddedSubIdx = 0;
         foreach (var track in tracks)
         {
-            var item = new ToolStripMenuItem(track.DisplayLabel()) { Checked = track.Selected };
+            var displayLabel = FormatBlurayAwareSubtitleLabel(track, track.External ? -1 : embeddedSubIdx++);
+            var item = new ToolStripMenuItem(displayLabel) { Checked = track.Selected };
             var id = track.Id.ToString();
             item.Click += (_, _) =>
             {
                 _mpv.SetSubtitleTrack(id);
-                _mpv.ShowOsd($"字幕：{track.DisplayLabel()}");
+                _mpv.ShowOsd($"字幕：{displayLabel}");
             };
             items.Add(item);
         }

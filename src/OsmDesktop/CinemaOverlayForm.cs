@@ -28,11 +28,14 @@ internal sealed class CinemaOverlayState
     public bool LinkedAudioAvailable { get; set; }
     public bool LinkedAudioEnabled { get; set; }
     public bool LinkedAudioBusy { get; set; }
+    public bool IsBlurayDisc { get; set; }
+    public bool BlurayMenuOpen { get; set; }
     public string? SkipLabel { get; set; }
     public long CacheSpeedBytesPerSec { get; set; }
     public string? AvailableUpdateTag { get; set; }
     public bool UpdateDownloading { get; set; }
     public IReadOnlyList<ChapterRegion> Chapters { get; set; } = Array.Empty<ChapterRegion>();
+    public IReadOnlyList<BlurayChapter> BlurayChapters { get; set; } = Array.Empty<BlurayChapter>();
 }
 
 internal sealed class CinemaOverlayForm : Form
@@ -89,6 +92,7 @@ internal sealed class CinemaOverlayForm : Form
     public event Action<Point>? SubtitleMenuRequested;
     public event Action<Point>? AudioMenuRequested;
     public event Action<Point>? SettingsMenuRequested;
+    public event Action? BlurayMenuClicked;
     public event Action? SkipClicked;
     public event Action? UpdateClicked;
     public event Action? UpdateDismissed;
@@ -358,6 +362,7 @@ internal sealed class CinemaOverlayForm : Form
             case "subtitle": SubtitleMenuRequested?.Invoke(anchor); break;
             case "audio": AudioMenuRequested?.Invoke(anchor); break;
             case "settings": SettingsMenuRequested?.Invoke(anchor); break;
+            case "bdmenu": BlurayMenuClicked?.Invoke(); break;
             case "skip": SkipClicked?.Invoke(); break;
             case "update": UpdateClicked?.Invoke(); break;
             case "updateClose": UpdateDismissed?.Invoke(); break;
@@ -707,6 +712,18 @@ internal sealed class CinemaOverlayForm : Form
                     }
                 }
 
+                // Subtle Blu-ray chapter notches on scrubber
+                if (_state.BlurayChapters.Count > 1)
+                {
+                    using var tickBrush = new SolidBrush(Color.FromArgb(140, 255, 255, 255));
+                    foreach (var ch in _state.BlurayChapters)
+                    {
+                        if (ch.StartSeconds <= 1.0 || ch.StartSeconds >= _state.Duration - 1.0) continue;
+                        var tx = _scrubberRect.X + (float)(_scrubberRect.Width * Math.Clamp(ch.StartSeconds / _state.Duration, 0, 1));
+                        g.FillRectangle(tickBrush, tx - 0.75f, trackY - 1f, 1.5f, trackH + 2f);
+                    }
+                }
+
                 // Hover preview fill + floating timestamp pill
                 if (scrubHovered && _mousePos.X >= _scrubberRect.X && _mousePos.X <= _scrubberRect.Right)
                 {
@@ -720,9 +737,14 @@ internal sealed class CinemaOverlayForm : Form
                     }
                     var hoverSec = hRatio * _state.Duration;
                     var hoverChap = _state.Chapters.FirstOrDefault(c => hoverSec >= c.Start && hoverSec <= c.End);
+                    var hoverBdChap = hoverChap == null && _state.BlurayChapters.Count > 1
+                        ? _state.BlurayChapters.LastOrDefault(c => hoverSec >= c.StartSeconds)
+                        : null;
                     var hoverTip = hoverChap != null && !string.IsNullOrEmpty(hoverChap.Label)
                         ? $"{hoverChap.Label} · {PlayerTheme.FormatTime(hoverSec)}"
-                        : PlayerTheme.FormatTime(hoverSec);
+                        : hoverBdChap != null
+                            ? $"{hoverBdChap.Title} · {PlayerTheme.FormatTime(hoverSec)}"
+                            : PlayerTheme.FormatTime(hoverSec);
                     using var tipFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
                     var ts = g.MeasureString(hoverTip, tipFont);
                     var pw = ts.Width + 12f;
@@ -852,6 +874,8 @@ internal sealed class CinemaOverlayForm : Form
                 rightOrder.Add(("audio", "音轨选择", btnSize));
                 rightOrder.Add(("subtitle", "字幕 / 偏移 / 大小", btnSize));
             }
+            if (_state.IsBlurayDisc)
+                rightOrder.Add(("bdmenu", "蓝光原盘菜单 (B)", btnSize));
             rightOrder.Add(("danmaku", _state.DanmakuEnabled ? "关闭弹幕 (D) · 右键设置" : "开启弹幕 (D) · 右键设置", btnSize));
             if (_state.LinkedAudioAvailable)
                 rightOrder.Add(("music", _state.LinkedAudioEnabled ? "切回 MV 原声 (A)" : "切换到音乐原声 (A)", btnSize));
@@ -882,6 +906,9 @@ internal sealed class CinemaOverlayForm : Form
                         break;
                     case "subtitle":
                         DrawCcIcon(g, cx, rowCy, iconSz, Color.White);
+                        break;
+                    case "bdmenu":
+                        DrawBlurayBadgeIcon(g, cx, rowCy, iconSz, _state.BlurayMenuOpen ? PlayerTheme.Accent : Color.White, _state.BlurayMenuOpen);
                         break;
                     case "danmaku":
                         DrawDanmakuIcon(g, cx, rowCy, iconSz, _state.DanmakuEnabled ? PlayerTheme.Accent : Color.FromArgb(215, 224, 226), _state.DanmakuEnabled);
@@ -1072,6 +1099,28 @@ internal sealed class CinemaOverlayForm : Form
         using var pen = new Pen(color, 1.65f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
         g.DrawLine(pen, cx - r, cy - r, cx + r, cy + r);
         g.DrawLine(pen, cx + r, cy - r, cx - r, cy + r);
+    }
+
+    private static void DrawBlurayBadgeIcon(Graphics g, float cx, float cy, float size, Color color, bool active)
+    {
+        var w = size * 1.48f;
+        var h = size * 1.02f;
+        var rect = new RectangleF(cx - w / 2f, cy - h / 2f, w, h);
+        using var path = CreateRoundedRect(rect.X, rect.Y, rect.Width, rect.Height, 3.5f);
+        if (active)
+        {
+            using var fill = new SolidBrush(color);
+            g.FillPath(fill, path);
+        }
+        else
+        {
+            using var pen = new Pen(color, 1.5f);
+            g.DrawPath(pen, path);
+        }
+        using var font = new Font("Segoe UI", Math.Max(7.2f, size * 0.50f), FontStyle.Bold);
+        using var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        using var tb = new SolidBrush(active ? Color.White : color);
+        g.DrawString("BD", font, tb, new RectangleF(rect.X, rect.Y + 0.4f, rect.Width, rect.Height), fmt);
     }
 
     private static void DrawMusicNoteIcon(Graphics g, float cx, float cy, float size, Color color)

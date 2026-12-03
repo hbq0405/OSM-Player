@@ -49,6 +49,15 @@ internal sealed class BridgeMessage
     [JsonPropertyName("url")]
     public string? Url { get; set; }
 
+    [JsonPropertyName("container")]
+    public string? Container { get; set; }
+
+    [JsonPropertyName("isBlurayIso")]
+    public bool? IsBlurayIso { get; set; }
+
+    [JsonPropertyName("blurayPlaylist")]
+    public int? BlurayPlaylist { get; set; }
+
     [JsonPropertyName("headers")]
     public Dictionary<string, string>? Headers { get; set; }
 

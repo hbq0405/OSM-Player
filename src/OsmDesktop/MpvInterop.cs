@@ -27,6 +27,38 @@ internal static class MpvInterop
     public const int MpvEndFileReasonQuit = 3;
     public const int MpvEndFileReasonError = 4;
 
+    public const int MpvErrorUnsupported = -11;
+    public const int MpvErrorLoadingFailed = -13;
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    public delegate long MpvStreamCbReadFn(nint cookie, nint buf, ulong nbytes);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    public delegate long MpvStreamCbSeekFn(nint cookie, long offset);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    public delegate long MpvStreamCbSizeFn(nint cookie);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    public delegate void MpvStreamCbCloseFn(nint cookie);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    public delegate void MpvStreamCbCancelFn(nint cookie);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MpvStreamCbInfo
+    {
+        public nint Cookie;
+        public nint ReadFn;
+        public nint SeekFn;
+        public nint SizeFn;
+        public nint CloseFn;
+        public nint CancelFn;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    public delegate int MpvStreamCbOpenRoFn(nint userData, nint uri, ref MpvStreamCbInfo info);
+
     [StructLayout(LayoutKind.Sequential)]
     public struct MpvEvent
     {
@@ -152,4 +184,7 @@ internal static class MpvInterop
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern nint mpv_wait_event(nint ctx, double timeout);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int mpv_stream_cb_add_ro(nint ctx, byte[] protocol, nint userData, MpvStreamCbOpenRoFn openFn);
 }
