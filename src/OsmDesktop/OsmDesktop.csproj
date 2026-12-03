@@ -11,7 +11,7 @@
     <RootNamespace>OsmDesktop</RootNamespace>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationIcon>Assets\osm-reel.ico</ApplicationIcon>
-    <Version>0.2.8</Version>
+    <Version>0.2.9</Version>
   </PropertyGroup>
 
   <ItemGroup>

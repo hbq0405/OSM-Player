@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -7,6 +8,9 @@ namespace OsmDesktop;
 internal sealed class MpvPlayer : IDisposable
 {
     private readonly object _lock = new();
+    private readonly object _clockLock = new();
+    private double _clockAnchorSec;
+    private long _clockAnchorStamp;
     private nint _handle;
     private Thread? _eventThread;
     private MpvBlurayStreamRegistry? _blurayStreams;
@@ -193,6 +197,22 @@ internal sealed class MpvPlayer : IDisposable
         MpvInterop.mpv_observe_property(_handle, 0, MpvInterop.ToUtf8Null(name), format);
     }
 
+    public (double MediaSeconds, long StopwatchTicks) GetClockAnchor()
+    {
+        lock (_clockLock)
+            return (_clockAnchorSec, _clockAnchorStamp);
+    }
+
+    private void UpdateClockAnchor(double seconds)
+    {
+        var stamp = Stopwatch.GetTimestamp();
+        lock (_clockLock)
+        {
+            _clockAnchorSec = Math.Max(0, seconds);
+            _clockAnchorStamp = stamp;
+        }
+    }
+
     public void Load(string url, Dictionary<string, string>? headers = null, double startTime = 0, double? speed = null, string? userAgent = null)
     {
         lock (_lock)
@@ -204,6 +224,7 @@ internal sealed class MpvPlayer : IDisposable
             EofReached = false;
             Seeking = false;
             CurrentTime = Math.Max(0, startTime);
+            UpdateClockAnchor(CurrentTime);
             Duration = 0;
             Buffering = true;
             Paused = false;
@@ -609,6 +630,7 @@ internal sealed class MpvPlayer : IDisposable
         {
             case "time-pos" when prop.Format == MpvInterop.MpvFormatDouble && prop.Data != 0:
                 CurrentTime = Marshal.PtrToStructure<double>(prop.Data);
+                UpdateClockAnchor(CurrentTime);
                 break;
             case "duration" when prop.Format == MpvInterop.MpvFormatDouble && prop.Data != 0:
                 Duration = Marshal.PtrToStructure<double>(prop.Data);

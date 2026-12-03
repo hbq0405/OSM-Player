@@ -882,6 +882,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         {
             _settings.AccentColor = hex.Trim();
             _settings.Save();
+            _danmaku.InvalidateLayout();
         }
         PushOverlayState();
     }
