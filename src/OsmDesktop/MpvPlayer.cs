@@ -29,7 +29,20 @@ internal sealed class MpvPlayer : IDisposable
     public string AudioCodec { get; private set; } = "";
     public int VideoWidth { get; private set; }
     public int VideoHeight { get; private set; }
+    public double VideoAspect { get; private set; }
     public double VideoFps { get; private set; }
+
+    public double DisplayAspectRatio
+    {
+        get
+        {
+            var raw = VideoAspect > 0.05
+                ? VideoAspect
+                : (VideoWidth > 0 && VideoHeight > 0 ? (double)VideoWidth / VideoHeight : 0);
+            if (raw <= 0.05) return 0;
+            return Rotation % 180 != 0 ? 1.0 / raw : raw;
+        }
+    }
     public long DroppedFrames { get; private set; }
     public int AudioChannels { get; private set; }
     public int AudioSampleRate { get; private set; }
@@ -141,6 +154,7 @@ internal sealed class MpvPlayer : IDisposable
             Observe("video-codec", MpvInterop.MpvFormatString);
             Observe("video-params/w", MpvInterop.MpvFormatInt64);
             Observe("video-params/h", MpvInterop.MpvFormatInt64);
+            Observe("video-params/aspect", MpvInterop.MpvFormatDouble);
             Observe("estimated-vf-fps", MpvInterop.MpvFormatDouble);
             Observe("frame-drop-count", MpvInterop.MpvFormatInt64);
             Observe("track-list/count", MpvInterop.MpvFormatInt64);
@@ -185,6 +199,7 @@ internal sealed class MpvPlayer : IDisposable
             AudioCodec = "";
             VideoWidth = 0;
             VideoHeight = 0;
+            VideoAspect = 0;
             AudioChannels = 0;
 
             SetPropertyStringLocked("user-agent", string.IsNullOrWhiteSpace(userAgent) ? DefaultUserAgent : userAgent.Trim());
@@ -640,6 +655,9 @@ internal sealed class MpvPlayer : IDisposable
                 break;
             case "video-params/h" when prop.Format == MpvInterop.MpvFormatInt64 && prop.Data != 0:
                 VideoHeight = (int)Marshal.ReadInt64(prop.Data);
+                break;
+            case "video-params/aspect" when prop.Format == MpvInterop.MpvFormatDouble && prop.Data != 0:
+                VideoAspect = Marshal.PtrToStructure<double>(prop.Data);
                 break;
             case "estimated-vf-fps" when prop.Format == MpvInterop.MpvFormatDouble && prop.Data != 0:
                 VideoFps = Marshal.PtrToStructure<double>(prop.Data);

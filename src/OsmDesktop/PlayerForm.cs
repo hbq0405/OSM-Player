@@ -9,7 +9,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private const int WmLButtonDblClk = 0x0203;
     private const int WmMouseMove = 0x0200;
     private const int WmMouseWheel = 0x020A;
+    private const int WmSetCursor = 0x0020;
     private const int WmNcHitTest = 0x0084;
+    private const int WmNcLButtonDown = 0x00A1;
+    private const int WmSizing = 0x0214;
     private const int HtClient = 1;
     private const int HtLeft = 10;
     private const int HtRight = 11;
@@ -19,6 +22,19 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private const int HtBottom = 15;
     private const int HtBottomLeft = 16;
     private const int HtBottomRight = 17;
+    private const int WmszLeft = 1;
+    private const int WmszRight = 2;
+    private const int WmszTop = 3;
+    private const int WmszTopLeft = 4;
+    private const int WmszTopRight = 5;
+    private const int WmszBottom = 6;
+    private const int WmszBottomLeft = 7;
+    private const int WmszBottomRight = 8;
+    private const int ResizeGrip = 8;
+    private const int IdcSizeNwse = 32642;
+    private const int IdcSizeNesw = 32643;
+    private const int IdcSizeWe = 32644;
+    private const int IdcSizeNs = 32645;
 
     private readonly AppSettings _settings;
     private readonly OsmSessionReporter _reporter;
@@ -80,6 +96,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private bool _videoDragging;
     private Point _lastMouseScreen;
     private double _fallbackDuration;
+    private double _appliedVideoAspect;
+    private bool _suppressBoundsSave;
     private string? _lastError;
     private bool _closingApp;
 
@@ -114,8 +132,11 @@ internal sealed class PlayerForm : Form, IMessageFilter
         ForeColor = PlayerTheme.TextPrimary;
         DoubleBuffered = true;
         KeyPreview = true;
-        MinimumSize = new Size(360, 224);
-        Size = new Size(Math.Clamp(settings.FloatingWidth, 360, 1280), Math.Clamp(settings.FloatingHeight, 224, 800));
+        MinimumSize = new Size(320, 200);
+        var initArea = (Screen.PrimaryScreen ?? Screen.AllScreens[0]).WorkingArea;
+        Size = new Size(
+            Math.Clamp(settings.FloatingWidth, 320, Math.Max(320, (int)(initArea.Width * 0.9))),
+            Math.Clamp(settings.FloatingHeight, 200, Math.Max(200, (int)(initArea.Height * 0.9))));
         Padding = Padding.Empty;
 
         _videoHost = new Panel
@@ -357,10 +378,12 @@ internal sealed class PlayerForm : Form, IMessageFilter
         PositionUpdateBanner();
         if (_bufferingOverlay != null && _bufferingOverlay.Visible)
             _bufferingOverlay.Reposition(VideoHostScreenBounds(), !_isFullscreen);
-        if (!_isFullscreen && Visible && WindowState == FormWindowState.Normal)
+        if (!_isFullscreen && Visible && WindowState == FormWindowState.Normal && !_suppressBoundsSave)
         {
             _settings.FloatingWidth = Width;
             _settings.FloatingHeight = Height;
+            _settings.FloatingX = Left;
+            _settings.FloatingY = Top;
             _settings.Save();
         }
     }
@@ -378,26 +401,61 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == WmSizing && !_isFullscreen && m.LParam != 0)
+        {
+            var aspect = _appliedVideoAspect > 0.05 ? _appliedVideoAspect : (_mpv?.DisplayAspectRatio ?? 0);
+            if (aspect > 0.05)
+            {
+                var rect = Marshal.PtrToStructure<NativeRect>(m.LParam);
+                var work = Screen.FromControl(this).WorkingArea;
+                var barH = _miniBar.Visible ? _miniBar.Height : 0;
+                var minW = MinimumSize.Width;
+                var maxW = Math.Max(minW, (int)(work.Width * 0.92));
+                var minVideoH = Math.Max(120, MinimumSize.Height - barH);
+                var maxVideoH = Math.Max(minVideoH, (int)(work.Height * 0.92) - barH);
+                var edge = (int)m.WParam;
+
+                var w = rect.Right - rect.Left;
+                var h = rect.Bottom - rect.Top;
+                int videoH;
+                if (edge is WmszTop or WmszBottom)
+                {
+                    videoH = Math.Clamp(h - barH, minVideoH, maxVideoH);
+                    w = Math.Clamp((int)Math.Round(videoH * aspect), minW, maxW);
+                    videoH = Math.Clamp((int)Math.Round(w / aspect), minVideoH, maxVideoH);
+                    var totalH = videoH + barH;
+                    if (edge == WmszTop) rect.Top = rect.Bottom - totalH;
+                    else rect.Bottom = rect.Top + totalH;
+                    // Keep right edge anchored when sitting near right side of screen, otherwise left edge.
+                    if (rect.Right >= work.Left + work.Width / 2) rect.Left = rect.Right - w;
+                    else rect.Right = rect.Left + w;
+                }
+                else
+                {
+                    w = Math.Clamp(w, minW, maxW);
+                    videoH = Math.Clamp((int)Math.Round(w / aspect), minVideoH, maxVideoH);
+                    w = Math.Clamp((int)Math.Round(videoH * aspect), minW, maxW);
+                    var totalH = videoH + barH;
+                    if (edge is WmszLeft or WmszTopLeft or WmszBottomLeft) rect.Left = rect.Right - w;
+                    else rect.Right = rect.Left + w;
+                    if (edge is WmszTopLeft or WmszTopRight) rect.Top = rect.Bottom - totalH;
+                    else rect.Bottom = rect.Top + totalH;
+                }
+
+                Marshal.StructureToPtr(rect, m.LParam, false);
+                m.Result = 1;
+                return;
+            }
+        }
+
         if (m.Msg == WmNcHitTest && !_isFullscreen)
         {
             base.WndProc(ref m);
             if ((int)m.Result == HtClient)
             {
                 var lParam = m.LParam.ToInt64();
-                var pt = PointToClient(new Point((short)(lParam & 0xFFFF), (short)((lParam >> 16) & 0xFFFF)));
-                const int grip = 6;
-                var left = pt.X <= grip;
-                var right = pt.X >= Width - grip;
-                var top = pt.Y <= grip;
-                var bottom = pt.Y >= Height - grip;
-                if (left && top) m.Result = HtTopLeft;
-                else if (right && top) m.Result = HtTopRight;
-                else if (left && bottom) m.Result = HtBottomLeft;
-                else if (right && bottom) m.Result = HtBottomRight;
-                else if (left) m.Result = HtLeft;
-                else if (right) m.Result = HtRight;
-                else if (top) m.Result = HtTop;
-                else if (bottom) m.Result = HtBottom;
+                var hit = HitTestResizeEdge(new Point((short)(lParam & 0xFFFF), (short)((lParam >> 16) & 0xFFFF)));
+                if (hit != 0) m.Result = hit;
             }
             return;
         }
@@ -462,6 +520,22 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 e.Handled = true;
                 if (_mpv != null) _mpv.SetSpeed(Math.Min(2.0, Math.Round(_mpv.Speed + 0.25, 2)));
                 break;
+            case Keys.Oemplus:
+            case Keys.Add:
+                if (!_isFullscreen && e.Control)
+                {
+                    e.Handled = true;
+                    ScaleFloatingWindow(1.12);
+                }
+                break;
+            case Keys.OemMinus:
+            case Keys.Subtract:
+                if (!_isFullscreen && e.Control)
+                {
+                    e.Handled = true;
+                    ScaleFloatingWindow(1.0 / 1.12);
+                }
+                break;
             case Keys.F:
                 e.Handled = true;
                 SetFullscreen(!_isFullscreen);
@@ -475,7 +549,40 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     public bool PreFilterMessage(ref Message m)
     {
-        if (!Visible || _videoHost.IsDisposed || !_videoHost.IsHandleCreated) return false;
+        if (!Visible || !IsHandleCreated || _videoHost.IsDisposed || !_videoHost.IsHandleCreated) return false;
+
+        var inForm = m.HWnd == Handle || IsChild(Handle, m.HWnd);
+        if (!inForm) return false;
+
+        // Edge/corner resize over child video HWND and bottom toolbar in borderless floating mode
+        if (!_isFullscreen && !_menuOpen)
+        {
+            if (m.Msg == WmSetCursor || m.Msg == WmMouseMove)
+            {
+                var hit = HitTestResizeEdge(Cursor.Position);
+                if (hit != 0 && !_videoDragging && !_draggingTitle)
+                {
+                    ApplyResizeCursor(hit);
+                    if (m.Msg == WmSetCursor) return true;
+                }
+            }
+            else if (m.Msg == WmLButtonDown)
+            {
+                var hit = HitTestResizeEdge(Cursor.Position);
+                if (hit != 0)
+                {
+                    Activate();
+                    _videoMouseDown = false;
+                    _videoDragging = false;
+                    _draggingTitle = false;
+                    _clickToggleTimer.Stop();
+                    ReleaseCapture();
+                    SendMessage(Handle, WmNcLButtonDown, hit, 0);
+                    return true;
+                }
+            }
+        }
+
         if (m.HWnd != _videoHost.Handle && !IsChild(_videoHost.Handle, m.HWnd)) return false;
         if (_updateBanner.Visible && _updateBanner.IsHandleCreated &&
             (m.HWnd == _updateBanner.Handle || IsChild(_updateBanner.Handle, m.HWnd)))
@@ -485,8 +592,17 @@ internal sealed class PlayerForm : Form, IMessageFilter
         {
             case WmMouseWheel:
                 var delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
-                if (_mpv != null && delta != 0)
-                    SetVolume(_masterVolume + (delta > 0 ? 5 : -5));
+                if (delta != 0)
+                {
+                    if (!_isFullscreen && (ModifierKeys & Keys.Control) == Keys.Control)
+                    {
+                        ScaleFloatingWindow(delta > 0 ? 1.10 : 1.0 / 1.10);
+                    }
+                    else if (_mpv != null)
+                    {
+                        SetVolume(_masterVolume + (delta > 0 ? 5 : -5));
+                    }
+                }
                 return true;
 
             case WmLButtonDblClk:
@@ -550,6 +666,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     {
         _activePlay = command;
         _lastError = null;
+        _appliedVideoAspect = 0;
         _fallbackDuration = command.Duration;
         _skipMode = command.SkipMode ?? 0;
         _introAutoSkipped = false;
@@ -1015,6 +1132,9 @@ internal sealed class PlayerForm : Form, IMessageFilter
             _miniSkipButton.BackColor = PlayerTheme.Accent;
         }
 
+        if (!_isFullscreen && _mpv.DisplayAspectRatio > 0.05 && Math.Abs(_mpv.DisplayAspectRatio - _appliedVideoAspect) > 0.015)
+            AdaptFloatingToVideoAspect(_mpv.DisplayAspectRatio);
+
         if (_lastError == null)
         {
             ShowOverlay(null);
@@ -1118,13 +1238,17 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     private Rectangle ComputeFloatingBounds(bool resetCorner)
     {
-        var w = Math.Clamp(_settings.FloatingWidth, MinimumSize.Width, 1280);
-        var h = Math.Clamp(_settings.FloatingHeight, MinimumSize.Height, 800);
         var area = (Screen.PrimaryScreen ?? Screen.AllScreens[0]).WorkingArea;
+        var maxW = Math.Max(MinimumSize.Width, (int)(area.Width * 0.90));
+        var maxH = Math.Max(MinimumSize.Height, (int)(area.Height * 0.90));
+        var w = Math.Clamp(_settings.FloatingWidth, MinimumSize.Width, maxW);
+        var h = Math.Clamp(_settings.FloatingHeight, MinimumSize.Height, maxH);
         if (!resetCorner && _settings.FloatingX >= 0 && _settings.FloatingY >= 0)
         {
             var pt = new Point(_settings.FloatingX, _settings.FloatingY);
             var scr = Screen.FromPoint(pt).WorkingArea;
+            w = Math.Clamp(w, MinimumSize.Width, Math.Max(MinimumSize.Width, (int)(scr.Width * 0.90)));
+            h = Math.Clamp(h, MinimumSize.Height, Math.Max(MinimumSize.Height, (int)(scr.Height * 0.90)));
             return new Rectangle(
                 Math.Clamp(pt.X, scr.Left, Math.Max(scr.Left, scr.Right - w)),
                 Math.Clamp(pt.Y, scr.Top, Math.Max(scr.Top, scr.Bottom - h)),
@@ -1134,6 +1258,105 @@ internal sealed class PlayerForm : Form, IMessageFilter
             Math.Max(area.Left, area.Right - w - 18),
             Math.Max(area.Top, area.Bottom - h - 18),
             w, h);
+    }
+
+    private void AdaptFloatingToVideoAspect(double aspect, int? explicitTargetWidth = null)
+    {
+        if (_isFullscreen || !Visible || aspect <= 0.05) return;
+        var area = Screen.FromControl(this).WorkingArea;
+        var barH = _miniBar.Visible ? _miniBar.Height : 0;
+        var minW = MinimumSize.Width;
+        var maxW = Math.Max(minW, (int)(area.Width * 0.90));
+        var minVideoH = Math.Max(120, MinimumSize.Height - barH);
+        var maxVideoH = Math.Max(minVideoH, (int)(area.Height * 0.85) - barH);
+
+        int targetW, targetVideoH;
+        if (explicitTargetWidth.HasValue)
+        {
+            targetW = Math.Clamp(explicitTargetWidth.Value, minW, maxW);
+            targetVideoH = Math.Clamp((int)Math.Round(targetW / aspect), minVideoH, maxVideoH);
+            targetW = Math.Clamp((int)Math.Round(targetVideoH * aspect), minW, maxW);
+        }
+        else if (aspect >= 1.0)
+        {
+            targetW = Math.Clamp(Width, minW, maxW);
+            targetVideoH = Math.Clamp((int)Math.Round(targetW / aspect), minVideoH, maxVideoH);
+            targetW = Math.Clamp((int)Math.Round(targetVideoH * aspect), minW, maxW);
+        }
+        else
+        {
+            // Portrait video (e.g. 9:16): choose a balanced vertical height instead of an overly tall or fat window.
+            targetVideoH = Math.Clamp((int)Math.Round(Math.Max(Width, 420) * 1.05), 360, maxVideoH);
+            targetW = Math.Clamp((int)Math.Round(targetVideoH * aspect), minW, maxW);
+            targetVideoH = Math.Clamp((int)Math.Round(targetW / aspect), minVideoH, maxVideoH);
+        }
+
+        var targetH = targetVideoH + barH;
+        var anchorRight = Left + Width / 2 >= area.Left + area.Width / 2;
+        var anchorBottom = Top + Height / 2 >= area.Top + area.Height / 2;
+        var nextX = anchorRight ? Right - targetW : Left;
+        var nextY = anchorBottom ? Bottom - targetH : Top;
+        nextX = Math.Clamp(nextX, area.Left, Math.Max(area.Left, area.Right - targetW));
+        nextY = Math.Clamp(nextY, area.Top, Math.Max(area.Top, area.Bottom - targetH));
+
+        _appliedVideoAspect = aspect;
+        _suppressBoundsSave = true;
+        try
+        {
+            Bounds = new Rectangle(nextX, nextY, targetW, targetH);
+        }
+        finally
+        {
+            _suppressBoundsSave = false;
+        }
+        _settings.FloatingWidth = Width;
+        _settings.FloatingHeight = Height;
+        _settings.FloatingX = Left;
+        _settings.FloatingY = Top;
+        _settings.Save();
+    }
+
+    private void ScaleFloatingWindow(double factor)
+    {
+        if (_isFullscreen || !Visible) return;
+        var aspect = _appliedVideoAspect > 0.05 ? _appliedVideoAspect : (_mpv?.DisplayAspectRatio ?? 0);
+        if (aspect <= 0.05)
+            aspect = Math.Max(0.5, (double)Width / Math.Max(120, Height - _miniBar.Height));
+        var nextW = (int)Math.Round(Width * factor);
+        AdaptFloatingToVideoAspect(aspect, explicitTargetWidth: nextW);
+        _mpv?.ShowOsd($"浮窗尺寸 {Width}×{Height}");
+    }
+
+    private int HitTestResizeEdge(Point screenPt)
+    {
+        var pt = PointToClient(screenPt);
+        if (pt.X < 0 || pt.Y < 0 || pt.X > Width || pt.Y > Height) return 0;
+        var left = pt.X <= ResizeGrip;
+        var right = pt.X >= Width - ResizeGrip;
+        var top = pt.Y <= ResizeGrip;
+        var bottom = pt.Y >= Height - ResizeGrip;
+        if (left && top) return HtTopLeft;
+        if (right && top) return HtTopRight;
+        if (left && bottom) return HtBottomLeft;
+        if (right && bottom) return HtBottomRight;
+        if (left) return HtLeft;
+        if (right) return HtRight;
+        if (top) return HtTop;
+        if (bottom) return HtBottom;
+        return 0;
+    }
+
+    private static void ApplyResizeCursor(int hit)
+    {
+        var idc = hit switch
+        {
+            HtTopLeft or HtBottomRight => IdcSizeNwse,
+            HtTopRight or HtBottomLeft => IdcSizeNesw,
+            HtLeft or HtRight => IdcSizeWe,
+            HtTop or HtBottom => IdcSizeNs,
+            _ => 0
+        };
+        if (idc != 0) SetCursor(LoadCursor(0, idc));
     }
 
     private void PositionFloatingWindow(bool resetCorner)
@@ -1199,6 +1422,19 @@ internal sealed class PlayerForm : Form, IMessageFilter
         var detailsItem = new ToolStripMenuItem("播放详情") { Checked = _showDetails };
         detailsItem.Click += (_, _) => ToggleDetails();
         menu.Items.Add(detailsItem);
+
+        var sizeSub = new ToolStripMenuItem("浮窗大小（拖边缘 / Ctrl+滚轮）");
+        foreach (var (label, widthPx) in new[] { ("迷你 (380px)", 380), ("标准 (520px)", 520), ("大窗 (720px)", 720), ("超大 (960px)", 960) })
+        {
+            var preset = new ToolStripMenuItem(label);
+            preset.Click += (_, _) =>
+            {
+                var aspect = _appliedVideoAspect > 0.05 ? _appliedVideoAspect : (_mpv?.DisplayAspectRatio ?? (16.0 / 9.0));
+                AdaptFloatingToVideoAspect(aspect, explicitTargetWidth: widthPx);
+            };
+            sizeSub.DropDownItems.Add(preset);
+        }
+        menu.Items.Add(sizeSub);
 
         var pinItem = new ToolStripMenuItem("窗口置顶") { Checked = _pinnedTopMost };
         pinItem.Click += (_, _) => TogglePin();
@@ -1503,6 +1739,24 @@ internal sealed class PlayerForm : Form, IMessageFilter
         try { BeginInvoke(action); } catch { }
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
     [DllImport("user32.dll")]
     private static extern bool IsChild(nint hWndParent, nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    private static extern nint SendMessage(nint hWnd, int msg, nint wParam, nint lParam);
+
+    [DllImport("user32.dll")]
+    private static extern nint LoadCursor(nint hInstance, int lpCursorName);
+
+    [DllImport("user32.dll")]
+    private static extern nint SetCursor(nint hCursor);
 }

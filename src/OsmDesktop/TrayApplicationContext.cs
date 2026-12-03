@@ -350,10 +350,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
             linkedAudioTested = laRes.IsSuccessStatusCode;
         }
 
-        double maxTime = 0;
+        double maxTime = 0, videoHostAspect = 0, videoSourceAspect = 0;
         string hwdec = "", videoCodec = "", audioCodec = "";
         int videoW = 0, videoH = 0, audioCh = 0;
-        bool visible = false, topMost = false, framelessMini = false, trueFullscreenVideo100Pct = false, returnedMini = false;
+        bool visible = false, topMost = false, framelessMini = false, aspectMatched = false, trueFullscreenVideo100Pct = false, returnedMini = false;
 
         var deadline = DateTime.UtcNow.AddSeconds(8);
         while (DateTime.UtcNow < deadline)
@@ -383,6 +383,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 visible = _player.Visible;
                 topMost = _player.TopMost;
                 framelessMini = _player.VideoHostBounds.Top == 0 && _player.VideoHostBounds.Left == 0 && _player.VideoHostBounds.Width == _player.ClientSize.Width;
+                videoSourceAspect = engine?.DisplayAspectRatio ?? ((double)videoW / videoH);
+                videoHostAspect = _player.VideoHostBounds.Height > 0 ? (double)_player.VideoHostBounds.Width / _player.VideoHostBounds.Height : 0;
+                aspectMatched = videoSourceAspect > 0 && Math.Abs(videoHostAspect - videoSourceAspect) <= 0.08;
 
                 var scr = Screen.FromControl(_player).Bounds;
                 _player.SetFullscreen(true);
@@ -405,7 +408,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         var linkedHardSeeks = _player.LinkedAudioHardSeekCount;
         var ok = pnaAllowed && healthOk && updaterParserOk && playOk && stopOk
-            && maxTime >= 0.8 && videoW > 0 && audioCh > 0 && visible && topMost && framelessMini
+            && maxTime >= 0.8 && videoW > 0 && audioCh > 0 && visible && topMost && framelessMini && aspectMatched
             && trueFullscreenVideo100Pct && returnedMini
             && (!linkedAudioTested || (linkedAudioActiveSeen && linkedHardSeeks <= 1));
 
@@ -427,6 +430,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
             hwdec,
             videoWidth = videoW,
             videoHeight = videoH,
+            videoSourceAspect = Math.Round(videoSourceAspect, 3),
+            videoHostAspect = Math.Round(videoHostAspect, 3),
+            aspectMatched,
             audioChannels = audioCh,
             visible,
             topMost,
