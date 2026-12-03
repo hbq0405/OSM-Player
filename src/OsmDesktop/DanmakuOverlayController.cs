@@ -1,42 +1,24 @@
-using System.Diagnostics;
-using System.Globalization;
-using System.Runtime.InteropServices;
-using System.Text;
+using System.Drawing;
 using System.Text.Json;
+using System.Windows.Forms;
 
 namespace OsmDesktop;
 
 /// <summary>
-/// High-smoothness libmpv ASS danmaku renderer:
-/// - Dedicated DWM VSync (`DwmFlush`) background render thread (60–120 FPS locked to display refresh, zero UI-thread jitter).
-/// - Continuous Stopwatch PLL clock interpolation anchored to libmpv's `time-pos` (eliminates 23.976fps video staircase judder).
-/// - 1920x1080 high-precision canvas with `0.00` subpixel coordinates, pre-baked ASS style fragments, binary-searched cue window,
-///   and zero-CPU idle skip while paused or empty.
+/// Manages OSM danmaku window fetching, caching, settings and drives the GPU Direct2D/DirectComposition
+/// <see cref="DanmakuOverlayForm"/> (decoupled from libmpv's 23.976fps video frame cadence).
 /// </summary>
 internal sealed class DanmakuOverlayController : IDisposable
 {
-    private const int OverlayId = 1;
-    private const int CanvasWidth = 1920;
-    private const int CanvasHeight = 1080;
     private const int WindowMs = 120000;
-    private const double BaseLifeMs = 9200.0; // Comfortable Bilibili-like scroll speed across 1920px canvas
-    private const double MinFrameIntervalMs = 7.5; // Cap at ~120 FPS on 144/240/360 Hz displays
 
     private readonly AppSettings _settings;
     private readonly HttpClient _http;
     private readonly System.Windows.Forms.Timer _fetchTimer;
+    private readonly DanmakuOverlayForm _overlayForm;
     private readonly Dictionary<int, List<DanmakuCue>> _pages = new();
-    private readonly object _pagesLock = new();
 
-    private volatile MpvPlayer? _mpv;
-    private volatile LayoutSnapshot _layout = LayoutSnapshot.Empty;
-    private volatile bool _layoutDirty = true;
-    private volatile bool _forceRedraw = true;
-    private volatile bool _disposed;
-
-    private Thread? _renderThread;
-    private CancellationTokenSource? _renderCts;
-
+    private MpvPlayer? _mpv;
     private string _apiOrigin = "";
     private string _itemId = "";
     private string _sessionId = "";
@@ -47,14 +29,19 @@ internal sealed class DanmakuOverlayController : IDisposable
     private DateTime _retryAfter = DateTime.MinValue;
     private CancellationTokenSource? _inflight;
     private int _inflightBase = -1;
+    private bool _disposed;
 
     public bool Enabled => _settings.DanmakuEnabled;
     public bool ServiceAvailable => _serviceAvailable;
     public string StatusNotice { get; private set; } = "";
+    public string Backend => _overlayForm.Backend;
+    public double RenderedFps => _overlayForm.RenderedFps;
 
     public DanmakuOverlayController(AppSettings settings)
     {
         _settings = settings;
+        _overlayForm = new DanmakuOverlayForm(settings);
+
         var handler = new HttpClientHandler();
         if (settings.AllowInsecureTls)
             handler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
@@ -68,6 +55,7 @@ internal sealed class DanmakuOverlayController : IDisposable
     {
         Reset();
         _mpv = mpv;
+        _overlayForm.SetMpv(mpv);
         _apiOrigin = (command.ApiOrigin ?? "").Trim().TrimEnd('/');
         _itemId = (command.ItemId ?? "").Trim();
         _sessionId = (command.SessionId ?? "").Trim();
@@ -77,7 +65,30 @@ internal sealed class DanmakuOverlayController : IDisposable
         _serviceAvailable = command.DanmakuAvailable ?? !string.IsNullOrEmpty(_apiOrigin);
 
         if (_settings.DanmakuEnabled)
-            StartLoop();
+            StartFetching();
+    }
+
+    public void SyncToHost(Form owner, Rectangle videoScreenBounds, Form? aboveForm)
+    {
+        if (_disposed) return;
+        if (!_settings.DanmakuEnabled || _mpv == null || string.IsNullOrEmpty(_apiOrigin) || string.IsNullOrEmpty(_itemId))
+        {
+            _overlayForm.HideOverlay();
+            return;
+        }
+        _overlayForm.SyncToHost(owner, videoScreenBounds, aboveForm);
+    }
+
+    public void HideOverlay()
+    {
+        if (_disposed) return;
+        _overlayForm.HideOverlay();
+    }
+
+    public void SetAccentColor(Color color)
+    {
+        if (_disposed) return;
+        _overlayForm.SetAccentColor(color);
     }
 
     public void SetEnabled(bool enabled)
@@ -88,80 +99,47 @@ internal sealed class DanmakuOverlayController : IDisposable
         {
             _retryAfter = DateTime.MinValue;
             _firstLoad = true;
-            _layoutDirty = true;
-            _forceRedraw = true;
-            StartLoop();
+            _overlayForm.InvalidateStyle();
+            StartFetching();
             _mpv?.ShowOsd("弹幕：已开启");
         }
         else
         {
-            StopLoop(clearOverlay: true);
+            StopFetching();
+            _overlayForm.HideOverlay();
             _mpv?.ShowOsd("弹幕：已关闭");
         }
     }
 
     public void InvalidateLayout()
     {
-        _layoutDirty = true;
-        _forceRedraw = true;
+        if (_disposed) return;
+        _overlayForm.InvalidateStyle();
     }
 
     public void Reset()
     {
-        StopLoop(clearOverlay: true);
-        lock (_pagesLock)
-            _pages.Clear();
-        _layout = LayoutSnapshot.Empty;
-        _layoutDirty = true;
-        _forceRedraw = true;
+        StopFetching();
+        _pages.Clear();
+        _overlayForm.ClearCues();
+        _overlayForm.HideOverlay();
         _firstLoad = true;
         _currentBase = -1;
         _retryAfter = DateTime.MinValue;
         StatusNotice = "";
     }
 
-    private void StartLoop()
+    private void StartFetching()
     {
         if (_mpv == null || string.IsNullOrEmpty(_apiOrigin) || string.IsNullOrEmpty(_itemId)) return;
         _fetchTimer.Start();
         MaybeFetchWindow();
-        StartRenderThread();
     }
 
-    private void StopLoop(bool clearOverlay)
+    private void StopFetching()
     {
         _fetchTimer.Stop();
         CancelInflight();
-        StopRenderThread();
-        if (clearOverlay)
-            _mpv?.ClearOsdOverlay(OverlayId);
-    }
-
-    private void StartRenderThread()
-    {
-        if (_renderThread != null && _renderThread.IsAlive) return;
-        var cts = new CancellationTokenSource();
-        _renderCts = cts;
-        _renderThread = new Thread(() => VsyncRenderLoop(cts.Token))
-        {
-            Name = "OSM-danmaku-vsync",
-            IsBackground = true,
-            Priority = ThreadPriority.AboveNormal
-        };
-        _renderThread.Start();
-    }
-
-    private void StopRenderThread()
-    {
-        var cts = _renderCts;
-        _renderCts = null;
-        if (cts != null)
-        {
-            try { cts.Cancel(); } catch { }
-            try { _renderThread?.Join(400); } catch { }
-            try { cts.Dispose(); } catch { }
-        }
-        _renderThread = null;
     }
 
     private void CancelInflight()
@@ -172,195 +150,25 @@ internal sealed class DanmakuOverlayController : IDisposable
         _inflightBase = -1;
     }
 
-    private void VsyncRenderLoop(CancellationToken ct)
-    {
-        var sb = new StringBuilder(4096);
-        var overlayHasContent = false;
-        var hasClock = false;
-        double smoothMs = 0;
-        long lastFrameTicks = Stopwatch.GetTimestamp();
-        long lastRenderTicks = 0;
-        double lastRenderedMs = -1;
-        var tickFreqMs = Stopwatch.Frequency / 1000.0;
-
-        while (!ct.IsCancellationRequested && !_disposed)
-        {
-            // Lock directly to Windows DWM compositor VSync for tear-free 60/90/120Hz motion.
-            if (DwmFlush() != 0)
-                Thread.Sleep(16);
-
-            if (ct.IsCancellationRequested || _disposed) break;
-
-            var nowTicks = Stopwatch.GetTimestamp();
-            if (lastRenderTicks != 0 && (nowTicks - lastRenderTicks) / tickFreqMs < MinFrameIntervalMs)
-                continue;
-
-            var mpv = _mpv;
-            if (!_settings.DanmakuEnabled || mpv == null)
-            {
-                if (overlayHasContent && mpv != null)
-                {
-                    mpv.ClearOsdOverlay(OverlayId);
-                    overlayHasContent = false;
-                }
-                Thread.Sleep(32);
-                continue;
-            }
-
-            if (_layoutDirty)
-            {
-                RebuildLayout();
-                _forceRedraw = true;
-            }
-
-            var layout = _layout;
-            var entries = layout.Entries;
-            if (entries.Length == 0)
-            {
-                if (overlayHasContent)
-                {
-                    mpv.ClearOsdOverlay(OverlayId);
-                    overlayHasContent = false;
-                }
-                lastFrameTicks = nowTicks;
-                Thread.Sleep(24);
-                continue;
-            }
-
-            var (anchorSec, anchorTicks) = mpv.GetClockAnchor();
-            var speed = Math.Clamp(mpv.Speed, 0.25, 4.0);
-            var pausedOrStalled = mpv.Paused || mpv.Buffering || mpv.Seeking || !mpv.FileIsLoaded;
-
-            if (pausedOrStalled)
-            {
-                smoothMs = Math.Max(0, anchorSec * 1000.0);
-                hasClock = true;
-                lastFrameTicks = nowTicks;
-
-                // While paused, skip redundant osd-overlay updates unless time/settings changed.
-                if (!_forceRedraw && Math.Abs(smoothMs - lastRenderedMs) < 0.5)
-                    continue;
-            }
-            else
-            {
-                var targetMs = anchorTicks > 0
-                    ? Math.Max(0, anchorSec * 1000.0 + ((nowTicks - anchorTicks) / tickFreqMs) * speed)
-                    : Math.Max(0, mpv.CurrentTime * 1000.0);
-
-                if (!hasClock)
-                {
-                    smoothMs = targetMs;
-                    hasClock = true;
-                }
-                else
-                {
-                    var dtMs = Math.Clamp((nowTicks - lastFrameTicks) / tickFreqMs, 0.0, 120.0) * speed;
-                    smoothMs += dtMs;
-
-                    // Phase-locked loop: snap instantly on seek/jump (>250ms), smoothly converge small clock drift (8%).
-                    var drift = targetMs - smoothMs;
-                    if (Math.Abs(drift) > 250.0)
-                        smoothMs = targetMs;
-                    else
-                        smoothMs += drift * 0.08;
-                }
-                lastFrameTicks = nowTicks;
-            }
-
-            var lifeMs = layout.LifeMs;
-            var startFloor = smoothMs - lifeMs;
-            var firstIdx = LowerBoundByStart(entries, startFloor);
-
-            sb.Clear();
-            var rendered = 0;
-
-            for (var i = firstIdx; i < entries.Length; i++)
-            {
-                var entry = entries[i];
-                if (entry.Start > smoothMs) break;
-                var elapsed = smoothMs - entry.Start;
-                if (elapsed < 0 || elapsed >= lifeMs) continue;
-
-                double x;
-                if (entry.IsStatic)
-                {
-                    x = entry.StaticX;
-                }
-                else
-                {
-                    var fraction = elapsed / lifeMs;
-                    x = entry.StartX + entry.DeltaX * fraction;
-                }
-
-                sb.Append(entry.AssHead)
-                  .Append(x.ToString("0.00", CultureInfo.InvariantCulture))
-                  .Append(',')
-                  .Append(entry.YText)
-                  .Append(entry.AssTail);
-
-                if (++rendered >= 100) break;
-            }
-
-            _forceRedraw = false;
-            lastRenderTicks = nowTicks;
-            lastRenderedMs = smoothMs;
-
-            if (rendered > 0)
-            {
-                mpv.SetOsdOverlay(OverlayId, sb.ToString(), CanvasWidth, CanvasHeight);
-                overlayHasContent = true;
-            }
-            else if (overlayHasContent)
-            {
-                mpv.ClearOsdOverlay(OverlayId);
-                overlayHasContent = false;
-            }
-        }
-    }
-
-    private static int LowerBoundByStart(PlacedDanmaku[] entries, double minStart)
-    {
-        var lo = 0;
-        var hi = entries.Length;
-        while (lo < hi)
-        {
-            var mid = lo + ((hi - lo) >> 1);
-            if (entries[mid].Start < minStart) lo = mid + 1;
-            else hi = mid;
-        }
-        return lo;
-    }
-
     private void MaybeFetchWindow()
     {
-        var mpv = _mpv;
-        if (!_settings.DanmakuEnabled || mpv == null || mpv.Paused || string.IsNullOrEmpty(_apiOrigin) || string.IsNullOrEmpty(_itemId))
+        if (!_settings.DanmakuEnabled || _mpv == null || string.IsNullOrEmpty(_apiOrigin) || string.IsNullOrEmpty(_itemId))
             return;
 
-        var nowMs = Math.Max(0, (int)(mpv.CurrentTime * 1000.0));
-        var baseStart = (nowMs / WindowMs) * WindowMs;
-        if (_currentBase != baseStart)
+        var nowMs = Math.Max(0, _mpv.CurrentTime * 1000.0);
+        var baseStart = (int)(Math.Floor(nowMs / WindowMs) * WindowMs);
+        if (baseStart != _currentBase)
         {
             _currentBase = baseStart;
-            _retryAfter = DateTime.MinValue;
+            PrunePages(baseStart);
+            PushMergedCues();
         }
 
-        int target;
-        lock (_pagesLock)
-        {
-            var staleKeys = _pages.Keys.Where(k => k < baseStart - WindowMs || k > baseStart + WindowMs).ToList();
-            if (staleKeys.Count > 0)
-            {
-                foreach (var k in staleKeys) _pages.Remove(k);
-                _layoutDirty = true;
-            }
-
-            target = !_pages.ContainsKey(baseStart)
-                ? baseStart
-                : (nowMs >= baseStart + WindowMs - 40000 && !_pages.ContainsKey(baseStart + WindowMs))
-                    ? baseStart + WindowMs
-                    : -1;
-        }
+        var target = !_pages.ContainsKey(baseStart)
+            ? baseStart
+            : (nowMs >= baseStart + WindowMs - 40000 && !_pages.ContainsKey(baseStart + WindowMs))
+                ? baseStart + WindowMs
+                : -1;
 
         if (_inflight != null && _inflightBase != baseStart)
             CancelInflight();
@@ -438,30 +246,34 @@ internal sealed class DanmakuOverlayController : IDisposable
                     if (string.IsNullOrEmpty(text)) continue;
                     var time = item.TryGetProperty("time", out var tm) ? tm.GetDouble() : -1;
                     var mode = item.TryGetProperty("mode", out var md) ? md.GetInt32() : 1;
-                    var color = item.TryGetProperty("color", out var cl) ? (cl.GetInt32() & 0xffffff) : 0xffffff;
-                    if (time < 0 || mode is not (1 or 4 or 5 or 6)) continue;
-                    cues.Add(new DanmakuCue(time, mode, color, text));
+                    var color = item.TryGetProperty("color", out var cl) ? cl.GetInt32() : 0xffffff;
+                    if (time < 0 || time > 604800000 || (mode != 1 && mode != 4 && mode != 5 && mode != 6)) continue;
+                    if (text.Length > 120) text = text[..120];
+                    cues.Add(new DanmakuCue(time, mode, color & 0xffffff, text.Replace('\r', ' ').Replace('\n', ' ')));
                 }
             }
+            cues.Sort((a, b) => a.Time.CompareTo(b.Time));
 
-            lock (_pagesLock)
-                _pages[targetStart] = cues;
-            _layoutDirty = true;
-            _forceRedraw = true;
+            _serviceAvailable = true;
+            _pages[targetStart] = cues;
+            PrunePages(baseStart);
+            PushMergedCues();
 
-            if (targetStart == baseStart)
+            if (_firstLoad)
             {
-                if (_firstLoad)
-                    _mpv?.ShowOsd(cues.Count > 0 ? $"已加载 {cues.Count} 条弹幕" : "当前时段暂无弹幕", 1800);
                 _firstLoad = false;
-                StatusNotice = "";
+                StatusNotice = cues.Count > 0 ? $"已加载 {cues.Count} 条弹幕" : "当前时段暂无弹幕";
+                _mpv?.ShowOsd(cues.Count > 0 ? $"弹幕已就绪（{cues.Count} 条）" : "已连接弹幕，当前时段暂无弹幕", 2000);
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException)
+        {
+            // Superseded by seek or reset.
+        }
         catch
         {
             _retryAfter = DateTime.UtcNow.AddSeconds(15);
-            if (_firstLoad) { _firstLoad = false; _mpv?.ShowOsd("弹幕拉取失败，稍后重试", 2200); }
+            if (_firstLoad) { _firstLoad = false; _mpv?.ShowOsd("弹幕连接失败", 2000); }
         }
         finally
         {
@@ -474,201 +286,35 @@ internal sealed class DanmakuOverlayController : IDisposable
         }
     }
 
-    private void RebuildLayout()
+    private void PrunePages(int baseStart)
     {
-        _layoutDirty = false;
+        var remove = _pages.Keys.Where(k => k < baseStart - WindowMs || k > baseStart + WindowMs).ToList();
+        foreach (var k in remove) _pages.Remove(k);
+    }
 
+    private void PushMergedCues()
+    {
+        var merged = new List<DanmakuCue>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var all = new List<DanmakuCue>();
-        lock (_pagesLock)
+        foreach (var page in _pages.Values)
         {
-            foreach (var page in _pages.Values)
+            foreach (var cue in page)
             {
-                foreach (var cue in page)
-                {
-                    var key = $"{(int)cue.Time}|{cue.Mode}|{cue.Color}|{cue.Text}";
-                    if (seen.Add(key))
-                        all.Add(cue);
-                }
+                var key = $"{cue.Time:0}/{cue.Mode}/{cue.Color}/{cue.Text}";
+                if (seen.Add(key)) merged.Add(cue);
             }
         }
-
-        if (all.Count == 0)
-        {
-            _layout = LayoutSnapshot.Empty;
-            return;
-        }
-
-        all.Sort((a, b) => a.Time.CompareTo(b.Time));
-
-        // Scale user's 720p-based font size setting proportionally onto the crisp 1920x1080 canvas.
-        var baseFont = Math.Clamp(_settings.DanmakuFontSize, 12, 42);
-        var fontSize = (int)Math.Round(baseFont * 1.5);
-        var lineHeight = fontSize + 15;
-        var lanes = Math.Max(1, Math.Min(Math.Clamp(_settings.DanmakuRows, 1, 16), (int)((CanvasHeight * 0.78 - 22) / lineHeight)));
-        var density = Math.Clamp(_settings.DanmakuDensity, 10, 100);
-        var life = BaseLifeMs / Math.Clamp(_settings.DanmakuSpeed, 0.5, 2.0);
-        var spacing = Math.Max(60.0, Math.Min(220.0, 900.0 / lanes));
-
-        var alphaByte = Math.Clamp(255 - (int)Math.Round(Math.Clamp(_settings.DanmakuOpacity, 10, 100) * 2.55), 0, 255);
-        var alphaHex = alphaByte.ToString("X2", CultureInfo.InvariantCulture);
-        var themeAssColor = _settings.DanmakuThemeColor ? ToAssColor(PlayerTheme.Accent) : null;
-
-        var previous = new PlacedDanmaku?[lanes];
-        double last = -1000;
-        var nextLane = 0;
-        var placedList = new List<PlacedDanmaku>(Math.Min(all.Count, 2048));
-
-        foreach (var cue in all)
-        {
-            var hash = StableHash(cue.Text, (int)cue.Time);
-            if ((uint)hash % 100 >= density) continue;
-
-            var width = EstimateTextWidth(cue.Text, fontSize);
-            var desired = Math.Max(cue.Time, last + spacing);
-            var best = double.PositiveInfinity;
-            var chosen = 0;
-
-            for (var offset = 0; offset < lanes; offset++)
-            {
-                var lane = (nextLane + offset) % lanes;
-                var old = previous[lane];
-                var start = desired;
-                if (old != null)
-                {
-                    if ((cue.Mode == 1 || cue.Mode == 6) && old.Mode == cue.Mode)
-                    {
-                        var priorSpeed = (CanvasWidth + old.Width) / life;
-                        var newSpeed = (CanvasWidth + width) / life;
-                        start = Math.Max(start, old.Start + Math.Ceiling((old.Width + 32) / priorSpeed));
-                        start = Math.Max(start, old.Start + life - Math.Floor((CanvasWidth - 32) / newSpeed));
-                    }
-                    else
-                    {
-                        start = Math.Max(start, old.Start + life);
-                    }
-                }
-                if (start < best)
-                {
-                    best = start;
-                    chosen = lane;
-                }
-            }
-
-            if (best - cue.Time > 1500) continue;
-
-            int align;
-            bool isStatic;
-            double staticX = 0, startX = 0, deltaX = 0, y;
-
-            if (cue.Mode == 4)
-            {
-                align = 2;
-                isStatic = true;
-                staticX = CanvasWidth / 2.0;
-                y = CanvasHeight - 96 - (chosen * lineHeight);
-            }
-            else if (cue.Mode == 5)
-            {
-                align = 8;
-                isStatic = true;
-                staticX = CanvasWidth / 2.0;
-                y = 22 + (chosen * lineHeight);
-            }
-            else if (cue.Mode == 6)
-            {
-                align = 7;
-                isStatic = false;
-                startX = -width;
-                deltaX = CanvasWidth + width;
-                y = 22 + (chosen * lineHeight);
-            }
-            else
-            {
-                align = 7;
-                isStatic = false;
-                startX = CanvasWidth;
-                deltaX = -(CanvasWidth + width);
-                y = 22 + (chosen * lineHeight);
-            }
-
-            var colorHex = themeAssColor ?? ToAssColor(cue.Color);
-            var assHead = $"{{\\an{align}\\q2\\pos(";
-            var yText = y.ToString("0.0", CultureInfo.InvariantCulture);
-            var assTail = $")\\fnMicrosoft YaHei\\b1\\fs{fontSize}\\c&H{colorHex}&\\1a&H{alphaHex}&\\3c&H000000&\\3a&H{alphaHex}&\\bord1.8\\shad0.9\\blur0.4}}{EscapeAss(cue.Text)}\n";
-
-            var placed = new PlacedDanmaku(cue.Mode, best, width, isStatic, staticX, startX, deltaX, assHead, yText, assTail);
-            placedList.Add(placed);
-            previous[chosen] = placed;
-            last = best;
-            nextLane = (chosen + 1) % lanes;
-        }
-
-        // Ensure entries are sorted strictly by Start for fast O(log N) binary search in the VSync loop.
-        placedList.Sort((a, b) => a.Start.CompareTo(b.Start));
-        _layout = new LayoutSnapshot(placedList.ToArray(), life);
+        merged.Sort((a, b) => a.Time.CompareTo(b.Time));
+        _overlayForm.SetCues(merged);
     }
-
-    private static double EstimateTextWidth(string text, int fontSize)
-    {
-        double w = 0;
-        foreach (var ch in text)
-            w += ch <= 0x7f ? fontSize * 0.56 : fontSize * 1.02;
-        return Math.Max(fontSize, w);
-    }
-
-    private static int StableHash(string text, int time)
-    {
-        unchecked
-        {
-            var h = time;
-            foreach (var ch in text) h = h * 31 + ch;
-            return h;
-        }
-    }
-
-    private static string ToAssColor(Color color) =>
-        $"{color.B:X2}{color.G:X2}{color.R:X2}";
-
-    private static string ToAssColor(int rgb)
-    {
-        var r = (rgb >> 16) & 0xff;
-        var g = (rgb >> 8) & 0xff;
-        var b = rgb & 0xff;
-        return $"{b:X2}{g:X2}{r:X2}";
-    }
-
-    private static string EscapeAss(string text) =>
-        text.Replace("\\", "\\\\").Replace("{", "\\{").Replace("}", "\\}").Replace("\r", "").Replace("\n", " ");
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        StopLoop(clearOverlay: true);
+        StopFetching();
         _fetchTimer.Dispose();
+        _overlayForm.Dispose();
         _http.Dispose();
-    }
-
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmFlush();
-
-    private sealed record DanmakuCue(double Time, int Mode, int Color, string Text);
-
-    private sealed record PlacedDanmaku(
-        int Mode,
-        double Start,
-        double Width,
-        bool IsStatic,
-        double StaticX,
-        double StartX,
-        double DeltaX,
-        string AssHead,
-        string YText,
-        string AssTail);
-
-    private sealed record LayoutSnapshot(PlacedDanmaku[] Entries, double LifeMs)
-    {
-        public static readonly LayoutSnapshot Empty = new(Array.Empty<PlacedDanmaku>(), BaseLifeMs);
     }
 }

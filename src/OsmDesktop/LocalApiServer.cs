@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace OsmDesktop;
 
@@ -81,14 +82,21 @@ internal sealed class LocalApiServer : IDisposable
             var path = req.Url?.AbsolutePath.TrimEnd('/').ToLowerInvariant() ?? "";
             if (path == "/health" && req.HttpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase))
             {
-                var playing = await OnUiAsync(() => _player.IsPlayingActive);
+                var healthInfo = await OnUiAsync(() => new
+                {
+                    playing = _player.IsPlayingActive,
+                    danmakuBackend = _player.DanmakuBackend,
+                    danmakuFps = _player.DanmakuFps
+                });
                 await WriteJsonAsync(res, 200, new
                 {
                     ok = true,
                     engine = "libmpv",
                     platform = "windows",
                     version = GitHubUpdater.CurrentVersion.ToString(3),
-                    playing
+                    healthInfo.playing,
+                    healthInfo.danmakuBackend,
+                    healthInfo.danmakuFps
                 });
                 return;
             }
@@ -210,5 +218,8 @@ internal sealed class LocalApiServer : IDisposable
         _cts.Dispose();
     }
 
-    private sealed record PlayerEventRecord(long Seq, string Type, string SessionId);
+    private sealed record PlayerEventRecord(
+        [property: JsonPropertyName("seq")] long Seq,
+        [property: JsonPropertyName("type")] string Type,
+        [property: JsonPropertyName("sessionId")] string SessionId);
 }

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace OsmDesktop;
@@ -71,6 +72,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private List<ChapterRegion> _chapters = new();
     private int _skipMode;
     private bool _introAutoSkipped;
+    private bool _outroAutoSkipped;
+    private bool _outroSkipCancelled;
+    private long _outroCountdownStartTicks;
+    private int _outroCountdownSeconds;
     private double _masterVolume;
     private bool _masterMuted;
     private string? _availableUpdateTag;
@@ -102,6 +107,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
     public bool IsFullscreen => _isFullscreen;
     public bool IsPlayingActive => _activePlay != null && Visible;
     public bool IsOverlayVisible => _overlay.Visible;
+    public string DanmakuBackend => _danmaku.Backend;
+    public double DanmakuFps => _danmaku.RenderedFps;
     public MpvPlayer? Engine => _mpv;
     public BlurayDisc? ActiveBlurayDisc => _blurayDisc;
     public BlurayPlaylist? ActiveBlurayPlaylist => _activeBlurayPlaylist;
@@ -115,6 +122,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         PlayerTheme.SetAccentHex(settings.AccentColor);
         _reporter = new OsmSessionReporter(settings.AllowInsecureTls);
         _danmaku = new DanmakuOverlayController(settings);
+        _danmaku.SetAccentColor(PlayerTheme.Accent);
         _linkedAudio = new LinkedAudioSyncController(
             settings,
             (text, ms) => _mpv?.ShowOsd(text, ms),
@@ -163,7 +171,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _overlay.PlayPauseClicked += () => { _mpv?.TogglePause(); WakeOverlay(); };
         _overlay.PrevClicked += () => ActionRequested?.Invoke("prev", _activePlay?.SessionId ?? "");
         _overlay.NextClicked += () => ActionRequested?.Invoke("next", _activePlay?.SessionId ?? "");
-        _overlay.SeekRequested += sec => { _mpv?.SeekAbsolute(sec); WakeOverlay(); };
+        _overlay.SeekRequested += sec => { CancelOutroCountdown(); _mpv?.SeekAbsolute(sec); WakeOverlay(); };
         _overlay.MuteClicked += () => { ToggleMute(); WakeOverlay(); };
         _overlay.VolumeRequested += vol => SetVolume(vol, showOsd: false);
         _overlay.SpeedMenuRequested += ShowSpeedMenu;
@@ -264,7 +272,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _hideOverlayTimer.Tick += (_, _) =>
         {
             _hideOverlayTimer.Stop();
-            if (!Visible || _menuOpen || (_mpv?.Paused ?? false) || _overlay.IsDraggingControl || _overlay.IsPointerOverControls)
+            if (!Visible || _menuOpen || (_mpv?.Paused ?? false) || _overlay.IsDraggingControl || _overlay.IsPointerOverControls || _outroCountdownSeconds > 0)
                 return;
             _overlay.FadeOut();
             if (_isFullscreen) _mpv?.SetCursorAutohide(true);
@@ -295,6 +303,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             _overlay.SyncBounds(Bounds);
         if (_bufferingOverlay != null && _bufferingOverlay.Visible)
             _bufferingOverlay.Reposition(VideoHostScreenBounds(), !_isFullscreen);
+        SyncDanmakuOverlay();
     }
 
     protected override void OnSizeChanged(EventArgs e)
@@ -306,6 +315,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         {
             _overlay.HideImmediate();
             _bufferingOverlay.HideLoading();
+            _danmaku.HideOverlay();
             return;
         }
         if (ShowInTaskbar && !_isFullscreen)
@@ -319,6 +329,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             _overlay.SyncBounds(Bounds);
         if (_bufferingOverlay != null && _bufferingOverlay.Visible)
             _bufferingOverlay.Reposition(VideoHostScreenBounds(), !_isFullscreen);
+        SyncDanmakuOverlay();
 
         if (!_isFullscreen && Visible && WindowState == FormWindowState.Normal && !_suppressBoundsSave)
         {
@@ -486,6 +497,13 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 e.Handled = true;
                 SetFullscreen(!_isFullscreen);
                 break;
+            case Keys.Escape when _outroCountdownSeconds > 0:
+                e.Handled = true;
+                _outroSkipCancelled = true;
+                CancelOutroCountdown();
+                _mpv?.ShowOsd("已取消自动跳过片尾");
+                PushOverlayState();
+                break;
             case Keys.Escape when _isFullscreen:
                 e.Handled = true;
                 SetFullscreen(false);
@@ -605,6 +623,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _fallbackDuration = command.Duration;
         _skipMode = command.SkipMode ?? 0;
         _introAutoSkipped = false;
+        _outroAutoSkipped = false;
+        _outroSkipCancelled = false;
+        _outroCountdownStartTicks = 0;
+        _outroCountdownSeconds = 0;
         _chapters = command.Chapters?.Where(c => c.End > c.Start).ToList() ?? new List<ChapterRegion>();
 
         ApplyAccentColor(command.AccentColor);
@@ -668,6 +690,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _danmaku.Attach(_mpv!, command);
         PushOverlayState();
         WakeOverlay();
+        SyncDanmakuOverlay();
         _uiTimer.Start();
         _linkedSyncTimer.Start();
         PlaybackStarted?.Invoke();
@@ -682,6 +705,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 PushOverlayState();
                 break;
             case "seek":
+                CancelOutroCountdown();
                 if (command.Position.HasValue) _mpv?.SeekAbsolute(command.Position.Value);
                 break;
             case "volume":
@@ -863,6 +887,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 _detailsForm.UpdateDetails(_mpv, Bounds, _linkedAudio);
         }
         RefreshUiTick();
+        SyncDanmakuOverlay();
     }
 
     private void MinimizeToTaskbar()
@@ -871,6 +896,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _blurayMenuForm.HideMenu();
         _overlay.HideImmediate();
         _bufferingOverlay.HideLoading();
+        _danmaku.HideOverlay();
         ShowInTaskbar = true;
         WindowState = FormWindowState.Minimized;
     }
@@ -882,6 +908,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         {
             _settings.AccentColor = hex.Trim();
             _settings.Save();
+            _danmaku.SetAccentColor(PlayerTheme.Accent);
             _danmaku.InvalidateLayout();
         }
         PushOverlayState();
@@ -916,21 +943,52 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private void ToggleDanmaku()
     {
         _danmaku.SetEnabled(!_danmaku.Enabled);
+        SyncDanmakuOverlay();
         PushOverlayState();
+    }
+
+    private void SyncDanmakuOverlay()
+    {
+        if (_danmaku == null || _closingApp) return;
+        if (!Visible || WindowState == FormWindowState.Minimized || _activePlay == null)
+        {
+            _danmaku.HideOverlay();
+            return;
+        }
+        _danmaku.SyncToHost(this, VideoHostScreenBounds(), _overlay);
+    }
+
+    private void CancelOutroCountdown()
+    {
+        _outroCountdownStartTicks = 0;
+        _outroCountdownSeconds = 0;
     }
 
     private ChapterRegion? ActiveChapterAt(double position, double duration)
     {
         if (duration <= 0 || _chapters.Count == 0) return null;
-        return _chapters.FirstOrDefault(c => position >= c.Start && position < c.End);
+        return _chapters.FirstOrDefault(c =>
+            c.Type.Equals("intro", StringComparison.OrdinalIgnoreCase)
+                ? position >= c.Start && position < c.End
+                : position >= c.Start && position <= Math.Max(c.End, duration));
     }
 
     private void SkipActiveChapter()
     {
         if (_mpv == null) return;
+        if (_skipMode == 1 && _outroCountdownSeconds > 0)
+        {
+            _outroSkipCancelled = true;
+            CancelOutroCountdown();
+            _mpv.ShowOsd("已取消自动跳过片尾");
+            PushOverlayState();
+            return;
+        }
+
         var dur = _mpv.Duration > 0 ? _mpv.Duration : _fallbackDuration;
         var chap = ActiveChapterAt(_mpv.CurrentTime, dur);
         if (chap == null) return;
+        CancelOutroCountdown();
         if (chap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase) && chap.End < dur)
         {
             _mpv.SeekAbsolute(chap.End);
@@ -938,6 +996,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         }
         else
         {
+            _outroAutoSkipped = true;
             _mpv.ShowOsd("已跳过片尾");
             OnPlaybackEnded();
         }
@@ -949,6 +1008,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         if (_isFullscreen) _mpv?.SetCursorAutohide(false);
         PushOverlayState();
         _overlay.Reveal(this, _isFullscreen ? Screen.FromControl(this).Bounds : Bounds);
+        SyncDanmakuOverlay();
         _hideOverlayTimer.Stop();
         if (!(_mpv?.Paused ?? false) && !_menuOpen)
             _hideOverlayTimer.Start();
@@ -1239,12 +1299,54 @@ internal sealed class PlayerForm : Form, IMessageFilter
         var pos = Math.Max(0, _mpv.CurrentTime);
 
         var activeChap = ActiveChapterAt(pos, dur);
-        if (activeChap != null && _skipMode == 1 && !_introAutoSkipped &&
-            activeChap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase) && activeChap.End < dur)
+        if (activeChap == null)
         {
-            _introAutoSkipped = true;
-            _mpv.SeekAbsolute(activeChap.End);
-            _mpv.ShowOsd("已自动跳过片头");
+            CancelOutroCountdown();
+            _outroSkipCancelled = false;
+        }
+        else if (_skipMode == 1)
+        {
+            var isIntro = activeChap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase);
+            if (isIntro)
+            {
+                CancelOutroCountdown();
+                if (!_introAutoSkipped && activeChap.End < dur)
+                {
+                    _introAutoSkipped = true;
+                    _mpv.SeekAbsolute(activeChap.End);
+                    _mpv.ShowOsd("已自动跳过片头");
+                }
+            }
+            else if (_mpv.Paused || _mpv.Buffering || _mpv.Seeking || !_mpv.FileIsLoaded)
+            {
+                CancelOutroCountdown();
+            }
+            else if (!_outroAutoSkipped && !_outroSkipCancelled)
+            {
+                if (_outroCountdownStartTicks == 0)
+                {
+                    _outroCountdownStartTicks = Stopwatch.GetTimestamp();
+                    _outroCountdownSeconds = 5;
+                    WakeOverlay();
+                }
+                else
+                {
+                    var elapsedMs = (Stopwatch.GetTimestamp() - _outroCountdownStartTicks) * 1000.0 / Stopwatch.Frequency;
+                    _outroCountdownSeconds = Math.Max(0, (int)Math.Ceiling((5000.0 - elapsedMs) / 1000.0));
+                }
+
+                if (_outroCountdownSeconds <= 0)
+                {
+                    _outroAutoSkipped = true;
+                    CancelOutroCountdown();
+                    _mpv.ShowOsd("已自动跳过片尾");
+                    OnPlaybackEnded();
+                }
+            }
+        }
+        else
+        {
+            CancelOutroCountdown();
         }
 
         if (!_isFullscreen && _mpv.DisplayAspectRatio > 0.05 && Math.Abs(_mpv.DisplayAspectRatio - _appliedVideoAspect) > 0.015)
@@ -1278,6 +1380,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
         string? skipLabel = null;
         if (activeChap != null && _skipMode == 0)
             skipLabel = activeChap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase) ? "跳过片头" : "跳过片尾";
+        else if (activeChap != null && _skipMode == 1 && _outroCountdownSeconds > 0)
+            skipLabel = $"即将跳过片尾 {_outroCountdownSeconds} · 取消";
 
         var showUpdate = !string.IsNullOrWhiteSpace(_availableUpdateTag) &&
                          !string.Equals(_dismissedUpdateTag, _availableUpdateTag, StringComparison.OrdinalIgnoreCase);
@@ -1344,6 +1448,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _settings.PinnedTopMost = _pinnedTopMost;
         _settings.Save();
         if (!_isFullscreen) TopMost = _pinnedTopMost;
+        SyncDanmakuOverlay();
         PushOverlayState();
         _mpv?.ShowOsd(_pinnedTopMost ? "已开启窗口置顶" : "已取消窗口置顶");
     }
