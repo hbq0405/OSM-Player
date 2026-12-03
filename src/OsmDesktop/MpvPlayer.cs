@@ -44,6 +44,7 @@ internal sealed class MpvPlayer : IDisposable
         }
     }
     public long DroppedFrames { get; private set; }
+    public long CacheSpeedBytesPerSec { get; private set; }
     public int AudioChannels { get; private set; }
     public int AudioSampleRate { get; private set; }
     public string ActiveAid { get; private set; } = "auto";
@@ -159,6 +160,7 @@ internal sealed class MpvPlayer : IDisposable
             Observe("video-params/aspect", MpvInterop.MpvFormatDouble);
             Observe("estimated-vf-fps", MpvInterop.MpvFormatDouble);
             Observe("frame-drop-count", MpvInterop.MpvFormatInt64);
+            Observe("cache-speed", MpvInterop.MpvFormatInt64);
             Observe("track-list/count", MpvInterop.MpvFormatInt64);
         }
 
@@ -202,6 +204,7 @@ internal sealed class MpvPlayer : IDisposable
             VideoWidth = 0;
             VideoHeight = 0;
             VideoAspect = 0;
+            CacheSpeedBytesPerSec = 0;
             AudioChannels = 0;
 
             SetPropertyStringLocked("user-agent", string.IsNullOrWhiteSpace(userAgent) ? DefaultUserAgent : userAgent.Trim());
@@ -666,6 +669,9 @@ internal sealed class MpvPlayer : IDisposable
                 break;
             case "frame-drop-count" when prop.Format == MpvInterop.MpvFormatInt64 && prop.Data != 0:
                 DroppedFrames = Marshal.ReadInt64(prop.Data);
+                break;
+            case "cache-speed" when prop.Format == MpvInterop.MpvFormatInt64 && prop.Data != 0:
+                CacheSpeedBytesPerSec = Math.Max(0, Marshal.ReadInt64(prop.Data));
                 break;
             case "audio-params/channel-count" when prop.Format == MpvInterop.MpvFormatInt64 && prop.Data != 0:
                 AudioChannels = (int)Marshal.ReadInt64(prop.Data);
