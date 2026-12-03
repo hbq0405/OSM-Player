@@ -401,13 +401,17 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 _player.SetFullscreen(false);
                 await Task.Delay(250);
                 returnedMini = !_player.IsFullscreen && _player.Visible && _player.VideoHostBounds.Top == 0;
+
+                // Re-enter fullscreen right before stop to verify closing directly from fullscreen leaves no shell behind.
+                _player.SetFullscreen(true);
+                await Task.Delay(150);
                 break;
             }
         }
 
         using var stopRes = await http.PostAsync("/command",
             new StringContent("{\"type\":\"stop\",\"sessionId\":\"smoke-http-1\"}", System.Text.Encoding.UTF8, "application/json"));
-        var stopOk = stopRes.IsSuccessStatusCode && !_player.Visible;
+        var stopOk = stopRes.IsSuccessStatusCode && !_player.Visible && !_player.IsOverlayVisible && !_player.IsFullscreen;
 
         var linkedHardSeeks = _player.LinkedAudioHardSeekCount;
         var ok = pnaAllowed && healthOk && updaterParserOk && playOk && stopOk

@@ -91,6 +91,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     public bool IsFullscreen => _isFullscreen;
     public bool IsPlayingActive => _activePlay != null && Visible;
+    public bool IsOverlayVisible => _overlay.Visible;
     public MpvPlayer? Engine => _mpv;
     public int LinkedAudioHardSeekCount => _linkedAudio.HardSeekCount;
     public Rectangle VideoHostBounds => _videoHost.Bounds;
@@ -705,6 +706,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         var previousSession = _activePlay?.SessionId ?? "";
         var pos = _mpv?.CurrentTime ?? 0;
         var dur = (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration;
+        _activePlay = null;
         _reporter.Stop(pos, dur, completed: false);
         _danmaku.Reset();
         _linkedAudio.Reset(_mpv, _masterVolume, _masterMuted);
@@ -713,17 +715,26 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _hideOverlayTimer.Stop();
         _clickToggleTimer.Stop();
         _mpv?.Stop();
-        _bufferingOverlay.HideLoading();
-        _overlay.HideImmediate();
+        _mpv?.SetCursorAutohide(false);
         _overlay.SetTitleLogo(null);
         _currentLogoUrl = "";
         Interlocked.Increment(ref _logoGeneration);
         _detailsForm.Hide();
         _showDetails = false;
-        if (_isFullscreen) SetFullscreen(false);
+        if (_isFullscreen)
+        {
+            _isFullscreen = false;
+            TopMost = _pinnedTopMost;
+            var target = _savedFloatingBounds.Width >= MinimumSize.Width && _savedFloatingBounds.Height >= MinimumSize.Height
+                ? _savedFloatingBounds
+                : ComputeFloatingBounds(resetCorner: false);
+            Bounds = target;
+            Win32WindowEffects.SetRoundedCorners(Handle, true);
+        }
         ShowInTaskbar = false;
-        _activePlay = null;
         Hide();
+        _bufferingOverlay.HideLoading();
+        _overlay.HideImmediate();
         if (notifyWeb && !string.IsNullOrEmpty(previousSession))
             ActionRequested?.Invoke("closed", previousSession);
     }
@@ -864,7 +875,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     private void WakeOverlay()
     {
-        if (!Visible || WindowState == FormWindowState.Minimized || _closingApp) return;
+        if (_activePlay == null || !Visible || WindowState == FormWindowState.Minimized || _closingApp) return;
         if (_isFullscreen) _mpv?.SetCursorAutohide(false);
         PushOverlayState();
         _overlay.Reveal(this, _isFullscreen ? Screen.FromControl(this).Bounds : Bounds);
