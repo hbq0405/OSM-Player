@@ -59,6 +59,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private CancellationTokenSource? _blurayOpenCts;
     private long _blurayGeneration;
     private bool _blurayLoading;
+    private bool _blurayFallbackAttempted;
     private string _titleText = "OSM 硬解浮窗";
     private string _subtitleText = "";
     private string _currentLogoUrl = "";
@@ -648,11 +649,17 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _linkedAudio.Reset(_mpv, _masterVolume, _masterMuted);
         _blurayMenuForm.HideMenu();
         CloseBlurayDisc();
+        _blurayFallbackAttempted = false;
         _reporter.Begin(command);
         if (IsBlurayIsoCommand(command))
         {
             ShowBufferingSpinner("正在解析蓝光原盘目录…");
-            StartBlurayOpen(command);
+            StartBlurayOpen(command, probeFirst: false);
+        }
+        else if (ShouldProbeForBlurayIso(command))
+        {
+            ShowBufferingSpinner("正在加载硬解播放…");
+            StartBlurayOpen(command, probeFirst: true);
         }
         else
         {
@@ -959,7 +966,19 @@ internal sealed class PlayerForm : Form, IMessageFilter
         return url.EndsWith(".iso", StringComparison.OrdinalIgnoreCase);
     }
 
-    private void StartBlurayOpen(BridgeMessage command)
+    private static bool ShouldProbeForBlurayIso(BridgeMessage command)
+    {
+        var url = (command.Url ?? "").Trim();
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+        if (!uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
+            !uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var ext = Path.GetExtension(Uri.UnescapeDataString(uri.AbsolutePath));
+        return string.IsNullOrEmpty(ext) || ext.Equals(".strm", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void StartBlurayOpen(BridgeMessage command, bool probeFirst)
     {
         var gen = Interlocked.Increment(ref _blurayGeneration);
         var cts = new CancellationTokenSource();
@@ -972,10 +991,51 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
         _ = Task.Run(() =>
         {
+            BlurayBlockSource? source = null;
             try
             {
-                WriteBlurayDiag($"[OPEN] title={command.Title} preferredPlaylist={preferredPlaylist} container={command.Container}");
-                var disc = BlurayDisc.Open(url, headers, ua, _settings.AllowInsecureTls, preferredPlaylist, cts.Token);
+                var safePath = Uri.TryCreate(url, UriKind.Absolute, out var parsed) ? parsed.AbsolutePath : url;
+                WriteBlurayDiag($"[OPEN] probeFirst={probeFirst} title={command.Title} path={safePath} preferredPlaylist={preferredPlaylist} container={command.Container}");
+
+                source = new BlurayBlockSource(url, headers, ua, _settings.AllowInsecureTls);
+                if (probeFirst)
+                {
+                    var isIso = false;
+                    var detail = "";
+                    try
+                    {
+                        isIso = source.ProbeIsBlurayIso(out detail, cts.Token);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception probeEx)
+                    {
+                        detail = $"probe-err={probeEx.Message}";
+                        isIso = false;
+                    }
+                    WriteBlurayDiag($"[PROBE] isIso={isIso} detail={detail}");
+                    if (!isIso)
+                    {
+                        source.Dispose();
+                        source = null;
+                        SafeBeginInvoke(() =>
+                        {
+                            if (Volatile.Read(ref _blurayGeneration) != gen || _closingApp || _activePlay != command)
+                                return;
+                            _blurayLoading = false;
+                            _mpv?.Load(command.Url!, command.Headers, command.StartTime, command.Rate, command.UserAgent);
+                            PushOverlayState();
+                        });
+                        return;
+                    }
+                    SafeBeginInvoke(() =>
+                    {
+                        if (Volatile.Read(ref _blurayGeneration) == gen && !_closingApp)
+                            ShowBufferingSpinner("正在解析蓝光原盘目录…");
+                    });
+                }
+
+                var disc = BlurayDisc.Open(source, preferredPlaylist, cts.Token);
+                source = null; // Ownership transferred to disc.
                 var main = disc.MainPlaylist;
                 WriteBlurayDiag($"[READY] discTitle='{disc.DiscTitle}' bdmv='{disc.BdmvPath}' playlists={disc.AllPlaylists.Count} menu={disc.MenuPlaylists.Count} main={main.FileName} items={main.Items.Count} dur={main.DurationSeconds:0.1}s chapters={main.Chapters.Count} uniqueBytes={main.UniqueSizeBytes}");
                 SafeBeginInvoke(() =>
@@ -1001,10 +1061,11 @@ internal sealed class PlayerForm : Form, IMessageFilter
             }
             catch (OperationCanceledException)
             {
-                // Cancelled because user switched media or closed player.
+                source?.Dispose();
             }
             catch (Exception ex)
             {
+                source?.Dispose();
                 WriteBlurayDiag($"[ERROR] {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
                 SafeBeginInvoke(() =>
                 {
@@ -1164,6 +1225,15 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     private void OnPlaybackError(string message)
     {
+        if (_blurayDisc == null && !_blurayLoading && !_blurayFallbackAttempted && _activePlay != null &&
+            message.Contains("unrecognized file format", StringComparison.OrdinalIgnoreCase))
+        {
+            _blurayFallbackAttempted = true;
+            ShowOverlay(null);
+            ShowBufferingSpinner("检测到未知封装，尝试蓝光原盘解析…");
+            StartBlurayOpen(_activePlay, probeFirst: true);
+            return;
+        }
         if (_blurayDisc != null || _blurayLoading)
             WriteBlurayDiag($"[PLAYBACK-ERROR] {message}");
         _lastError = message;

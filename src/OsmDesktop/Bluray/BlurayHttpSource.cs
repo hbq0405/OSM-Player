@@ -241,6 +241,132 @@ internal sealed class BlurayBlockSource : IBlurayBlockSource
 
     internal bool IsLocalFile => _isLocalFile;
 
+    private static readonly string[] KnownNonIsoExtensions =
+    [
+        ".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".ts", ".m2ts", ".flv", ".wmv", ".rmvb", ".mpg", ".mpeg", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav"
+    ];
+
+    /// <summary>
+    /// Lightweight probe for `.strm` or extensionless stream URLs to detect Blu-ray ISO targets:
+    /// 1) Inspects 302 Location path (instant exit on known video extensions; instant hit on `.iso`).
+    /// 2) Checks Content-Disposition filename for `.iso`.
+    /// 3) Checks UDF Volume Recognition Sequence (`BEA01`/`NSR02`/`NSR03`) at byte offset 32768 (sector 16).
+    /// When returning true, the resolved redirect URI is preserved on this instance to avoid a second 302 call.
+    /// </summary>
+    public bool ProbeIsBlurayIso(out string detail, CancellationToken ct = default)
+    {
+        detail = "";
+        if (_isLocalFile)
+        {
+            if (_localPath != null && _localPath.EndsWith(".iso", StringComparison.OrdinalIgnoreCase))
+            {
+                detail = "local-ext=.iso";
+                return true;
+            }
+            var sample = new byte[4096];
+            var n = ReadLocal(32768, sample, 0, sample.Length);
+            if (HasUdfMagic(sample, n))
+            {
+                detail = "local-udf-magic";
+                return true;
+            }
+            detail = "local-not-iso";
+            return false;
+        }
+
+        if (_http == null || _originUri == null) return false;
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(12));
+
+        var current = _originUri;
+        for (var hops = 0; hops < 6; hops++)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, current);
+            req.Headers.TryAddWithoutValidation("User-Agent", _userAgent);
+            req.Headers.Range = new RangeHeaderValue(32768, 32768 + 4095);
+            if (SameOrigin(current, _originUri))
+            {
+                foreach (var kv in _originHeaders)
+                    req.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
+            }
+
+            using var resp = _http.Send(req, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
+            var code = (int)resp.StatusCode;
+            if (code is 301 or 302 or 303 or 307 or 308 && resp.Headers.Location != null)
+            {
+                var next = resp.Headers.Location.IsAbsoluteUri
+                    ? resp.Headers.Location
+                    : new Uri(current, resp.Headers.Location);
+                SetResolvedUri(next);
+                var nextPath = Uri.UnescapeDataString(next.AbsolutePath);
+                if (nextPath.EndsWith(".iso", StringComparison.OrdinalIgnoreCase))
+                {
+                    detail = $"redirect-ext=.iso ({next.Host})";
+                    return true;
+                }
+                if (KnownNonIsoExtensions.Any(ext => nextPath.EndsWith(ext, StringComparison.OrdinalIgnoreCase)))
+                {
+                    detail = $"redirect-non-iso={Path.GetExtension(nextPath)}";
+                    return false;
+                }
+                current = next;
+                continue;
+            }
+
+            var disp = resp.Content.Headers.ContentDisposition?.FileNameStar
+                ?? resp.Content.Headers.ContentDisposition?.FileName
+                ?? "";
+            if (disp.Trim('"').EndsWith(".iso", StringComparison.OrdinalIgnoreCase))
+            {
+                if (current != _originUri) SetResolvedUri(current);
+                detail = $"content-disposition={disp.Trim('"')}";
+                return true;
+            }
+
+            if (resp.StatusCode == HttpStatusCode.PartialContent)
+            {
+                ParseContentRangeSize(resp, 32768);
+                if (current != _originUri) SetResolvedUri(current);
+                using var stream = resp.Content.ReadAsStream(timeoutCts.Token);
+                var buf = new byte[4096];
+                var got = 0;
+                while (got < buf.Length)
+                {
+                    var n = stream.Read(buf, got, buf.Length - got);
+                    if (n <= 0) break;
+                    got += n;
+                }
+                if (HasUdfMagic(buf, got))
+                {
+                    detail = $"udf-magic-bytes (http206, host={current.Host})";
+                    return true;
+                }
+                detail = $"http206-not-udf (host={current.Host})";
+                return false;
+            }
+
+            detail = $"http-{code}";
+            return false;
+        }
+
+        detail = "too-many-redirects";
+        return false;
+    }
+
+    private static bool HasUdfMagic(byte[] buf, int length)
+    {
+        // UDF / ISO-9660 Volume Recognition Sequence at sector 16 (offset 0) & sector 17 (offset 2048):
+        // bytes [1..5] are "BEA01", "NSR02", "NSR03", or "CD001"
+        foreach (var off in new[] { 1, 2049 })
+        {
+            if (off + 5 > length) continue;
+            if ((buf[off] == 'B' && buf[off + 1] == 'E' && buf[off + 2] == 'A' && buf[off + 3] == '0' && buf[off + 4] == '1') ||
+                (buf[off] == 'N' && buf[off + 1] == 'S' && buf[off + 2] == 'R' && buf[off + 3] == '0' && (buf[off + 4] == '2' || buf[off + 4] == '3')))
+                return true;
+        }
+        return false;
+    }
+
     private byte[] GetOrLoadBlock(long blockBase, CancellationToken ct)
     {
         lock (_cacheLock)

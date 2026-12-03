@@ -144,6 +144,11 @@ internal sealed class BlurayDisc : IDisposable
     public static BlurayDisc Open(string url, Dictionary<string, string>? headers, string? userAgent, bool allowInsecureTls, int? preferredPlaylistId = null, CancellationToken ct = default)
     {
         var rootSource = new BlurayBlockSource(url, headers, userAgent, allowInsecureTls);
+        return Open(rootSource, preferredPlaylistId, ct);
+    }
+
+    public static BlurayDisc Open(BlurayBlockSource rootSource, int? preferredPlaylistId = null, CancellationToken ct = default)
+    {
         try
         {
             var outerFs = UdfFilesystem.Open(rootSource, ct);
