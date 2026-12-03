@@ -27,7 +27,6 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private static readonly Color TextPrimary = Color.FromArgb(242, 245, 244);
     private static readonly Color TextMuted = Color.FromArgb(158, 170, 166);
 
-    private readonly Form _ownerForm;
     private readonly AppSettings _settings;
     private readonly Panel _headerBar;
     private readonly Label _titleLabel;
@@ -54,29 +53,25 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private BridgeMessage? _activePlay;
     private bool _isFullscreen;
     private bool _pinnedTopMost;
-    private bool _hasCustomOffset;
-    private int _offsetFromRight = 16;
-    private int _offsetFromBottom = 16;
     private Point _dragStartScreen;
     private Point _dragStartForm;
     private bool _dragging;
-    private DateTime _lastBridgeReport = DateTime.MinValue;
     private double _fallbackDuration;
     private string? _lastError;
     private bool _closingApp;
 
-    public event Action<PlayerSnapshot>? StatePosted;
     public event Action<string, string>? ActionRequested;
 
     public bool IsFullscreen => _isFullscreen;
+    public bool IsPlayingActive => _activePlay != null && Visible;
     public MpvPlayer? Engine => _mpv;
 
-    public PlayerForm(Form ownerForm, AppSettings settings)
+    public PlayerForm(AppSettings settings)
     {
-        _ownerForm = ownerForm;
         _settings = settings;
         _pinnedTopMost = settings.PinnedTopMost;
 
+        Text = "OSM 硬解浮窗";
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -115,7 +110,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             Text = "libmpv"
         };
 
-        _pinButton = MakeIconButton("顶", "切换全局置顶（画中画）", 26);
+        _pinButton = MakeIconButton("顶", "切换窗口置顶", 28);
         _pinButton.Click += (_, _) => TogglePin();
 
         _fullscreenButton = MakeIconButton("⛶", "全屏 / 退出全屏 (F)", 26);
@@ -261,10 +256,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         };
 
         UpdatePinVisual();
-
-        _ownerForm.LocationChanged += (_, _) => SyncWithOwner();
-        _ownerForm.SizeChanged += (_, _) => SyncWithOwner();
-        _ownerForm.Resize += (_, _) => SyncWithOwner();
+        PositionFloatingWindow(resetCorner: false);
 
         Application.AddMessageFilter(this);
     }
@@ -288,7 +280,19 @@ internal sealed class PlayerForm : Form, IMessageFilter
         {
             _settings.FloatingWidth = Width;
             _settings.FloatingHeight = Height;
+            _settings.Save();
         }
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!_closingApp && e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            StopAndHide(notifyWeb: true);
+            return;
+        }
+        base.OnFormClosing(e);
     }
 
     protected override void WndProc(ref Message m)
@@ -399,12 +403,12 @@ internal sealed class PlayerForm : Form, IMessageFilter
         if (!Visible)
         {
             TopMost = _pinnedTopMost;
-            Show(_ownerForm);
-            SnapToOwner();
+            PositionFloatingWindow(resetCorner: false);
+            Show();
         }
         else if (!_isFullscreen)
         {
-            SyncWithOwner();
+            TopMost = _pinnedTopMost;
         }
 
         if (command.Fullscreen == true && !_isFullscreen)
@@ -455,6 +459,37 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 _nextButton.Visible = command.HasNext;
                 break;
         }
+    }
+
+    public PlayerSnapshot CurrentSnapshot()
+    {
+        var dur = (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration;
+        return new PlayerSnapshot
+        {
+            Type = "state",
+            SessionId = _activePlay?.SessionId ?? "",
+            ItemId = _activePlay?.ItemId ?? "",
+            CurrentTime = _mpv?.CurrentTime ?? 0,
+            Duration = dur,
+            Paused = _mpv?.Paused ?? true,
+            Buffering = _mpv?.Buffering ?? false,
+            Volume = _mpv?.Volume ?? _settings.Volume,
+            Rate = _mpv?.Speed ?? 1.0,
+            Fullscreen = _isFullscreen,
+            Pinned = _pinnedTopMost,
+            Hwdec = _mpv?.HwdecCurrent ?? "",
+            VideoCodec = _mpv?.VideoCodec ?? "",
+            AudioCodec = _mpv?.AudioCodec ?? "",
+            Error = _lastError
+        };
+    }
+
+    public void SnapToBottomRight()
+    {
+        _settings.FloatingX = -1;
+        _settings.FloatingY = -1;
+        _settings.Save();
+        PositionFloatingWindow(resetCorner: true);
     }
 
     public void StopAndHide(bool notifyWeb)
@@ -521,12 +556,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
         }
 
         UpdateCodecBadge();
-        EmitSnapshot(force: true);
     }
 
     private void OnPlaybackEnded()
     {
-        EmitSnapshot(force: true);
         if (_activePlay != null)
             ActionRequested?.Invoke("ended", _activePlay.SessionId ?? "");
     }
@@ -535,7 +568,6 @@ internal sealed class PlayerForm : Form, IMessageFilter
     {
         _lastError = message;
         ShowOverlay(message);
-        EmitSnapshot(force: true);
     }
 
     private void RefreshUiTick()
@@ -552,7 +584,6 @@ internal sealed class PlayerForm : Form, IMessageFilter
             ShowOverlay(_mpv.Buffering ? "正在缓冲…" : null);
 
         UpdateCodecBadge();
-        EmitSnapshot(force: false);
     }
 
     private void UpdateCodecBadge()
@@ -584,33 +615,6 @@ internal sealed class PlayerForm : Form, IMessageFilter
         return raw.Length > 10 ? raw[..10].ToUpperInvariant() : raw.ToUpperInvariant();
     }
 
-    private void EmitSnapshot(bool force)
-    {
-        if (_mpv == null || _activePlay == null) return;
-        var now = DateTime.UtcNow;
-        if (!force && (now - _lastBridgeReport).TotalMilliseconds < 900) return;
-        _lastBridgeReport = now;
-
-        StatePosted?.Invoke(new PlayerSnapshot
-        {
-            Type = "state",
-            SessionId = _activePlay.SessionId ?? "",
-            ItemId = _activePlay.ItemId ?? "",
-            CurrentTime = _mpv.CurrentTime,
-            Duration = _mpv.Duration > 0 ? _mpv.Duration : _fallbackDuration,
-            Paused = _mpv.Paused,
-            Buffering = _mpv.Buffering,
-            Volume = _mpv.Volume,
-            Rate = _mpv.Speed,
-            Fullscreen = _isFullscreen,
-            Pinned = _pinnedTopMost,
-            Hwdec = _mpv.HwdecCurrent,
-            VideoCodec = _mpv.VideoCodec,
-            AudioCodec = _mpv.AudioCodec,
-            Error = _lastError
-        });
-    }
-
     private void SetVolume(double volume)
     {
         if (_mpv == null) return;
@@ -626,7 +630,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _settings.Save();
         if (!_isFullscreen) TopMost = _pinnedTopMost;
         UpdatePinVisual();
-        _mpv?.ShowOsd(_pinnedTopMost ? "已开启全局置顶" : "已跟随主窗口层级");
+        _mpv?.ShowOsd(_pinnedTopMost ? "已开启窗口置顶" : "已取消窗口置顶");
     }
 
     private void UpdatePinVisual()
@@ -642,7 +646,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         if (_isFullscreen)
         {
             Padding = Padding.Empty;
-            var screen = Screen.FromControl(_ownerForm);
+            var screen = Screen.FromControl(this);
             TopMost = true;
             Bounds = screen.Bounds;
             _fullscreenButton.Text = "❐";
@@ -657,9 +661,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
             TopMost = _pinnedTopMost;
             Size = new Size(Math.Clamp(_settings.FloatingWidth, 340, 1280), Math.Clamp(_settings.FloatingHeight, 232, 800));
             _fullscreenButton.Text = "⛶";
-            SnapToOwner();
+            PositionFloatingWindow(resetCorner: false);
         }
-        EmitSnapshot(force: true);
     }
 
     private void ShowFullscreenControls()
@@ -676,37 +679,22 @@ internal sealed class PlayerForm : Form, IMessageFilter
         return _headerBar.Bounds.Contains(cursor) || _controlBar.Bounds.Contains(cursor);
     }
 
-    public void SyncWithOwner()
+    private void PositionFloatingWindow(bool resetCorner)
     {
-        if (_closingApp || IsDisposed || _activePlay == null) return;
-        if (_ownerForm.WindowState == FormWindowState.Minimized)
+        if (_isFullscreen) return;
+        var area = (Screen.PrimaryScreen ?? Screen.AllScreens[0]).WorkingArea;
+        if (!resetCorner && _settings.FloatingX >= 0 && _settings.FloatingY >= 0)
         {
-            if (!_pinnedTopMost && !_isFullscreen && Visible)
-                Hide();
+            var pt = new Point(_settings.FloatingX, _settings.FloatingY);
+            var scr = Screen.FromPoint(pt).WorkingArea;
+            Location = new Point(
+                Math.Clamp(pt.X, scr.Left, Math.Max(scr.Left, scr.Right - Width)),
+                Math.Clamp(pt.Y, scr.Top, Math.Max(scr.Top, scr.Bottom - Height)));
             return;
         }
-        if (!Visible && _activePlay != null)
-            Show(_ownerForm);
-
-        if (!_isFullscreen)
-            SnapToOwner();
-    }
-
-    private void SnapToOwner()
-    {
-        if (_isFullscreen || _ownerForm.IsDisposed || _ownerForm.WindowState == FormWindowState.Minimized) return;
-        var client = _ownerForm.RectangleToScreen(_ownerForm.ClientRectangle);
-        if (client.Width < 100 || client.Height < 100) return;
-
-        var rightOffset = _hasCustomOffset ? _offsetFromRight : 16;
-        var bottomOffset = _hasCustomOffset ? _offsetFromBottom : 16;
-        var x = client.Right - Width - rightOffset;
-        var y = client.Bottom - Height - bottomOffset;
-
-        var area = Screen.FromControl(_ownerForm).WorkingArea;
-        x = Math.Clamp(x, area.Left, Math.Max(area.Left, area.Right - Width));
-        y = Math.Clamp(y, area.Top, Math.Max(area.Top, area.Bottom - Height));
-        Location = new Point(x, y);
+        Location = new Point(
+            Math.Max(area.Left, area.Right - Width - 18),
+            Math.Max(area.Top, area.Bottom - Height - 18));
     }
 
     private void WireDrag(Control target)
@@ -723,16 +711,19 @@ internal sealed class PlayerForm : Form, IMessageFilter
             if (!_dragging || _isFullscreen) return;
             var cur = Cursor.Position;
             Location = new Point(_dragStartForm.X + (cur.X - _dragStartScreen.X), _dragStartForm.Y + (cur.Y - _dragStartScreen.Y));
-            var client = _ownerForm.RectangleToScreen(_ownerForm.ClientRectangle);
-            _offsetFromRight = client.Right - Right;
-            _offsetFromBottom = client.Bottom - Bottom;
-            _hasCustomOffset = true;
         };
-        target.MouseUp += (_, _) => _dragging = false;
+        target.MouseUp += (_, _) =>
+        {
+            if (!_dragging) return;
+            _dragging = false;
+            _settings.FloatingX = Left;
+            _settings.FloatingY = Top;
+            _settings.Save();
+        };
         target.DoubleClick += (_, _) =>
         {
             if (_isFullscreen) SetFullscreen(false);
-            else { _hasCustomOffset = false; SnapToOwner(); }
+            else SnapToBottomRight();
         };
     }
 

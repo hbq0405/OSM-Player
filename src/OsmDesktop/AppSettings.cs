@@ -4,20 +4,17 @@ namespace OsmDesktop;
 
 internal sealed class AppSettings
 {
-    public string ServerUrl { get; set; } = "";
-    public int WindowX { get; set; } = -1;
-    public int WindowY { get; set; } = -1;
-    public int WindowWidth { get; set; } = 1360;
-    public int WindowHeight { get; set; } = 860;
-    public bool WindowMaximized { get; set; }
+    public int ListenPort { get; set; } = 48621;
     public double Volume { get; set; } = 100;
-    public bool PinnedTopMost { get; set; }
+    public bool PinnedTopMost { get; set; } = true;
     public int FloatingWidth { get; set; } = 460;
     public int FloatingHeight { get; set; } = 316;
+    public int FloatingX { get; set; } = -1;
+    public int FloatingY { get; set; } = -1;
     public bool AllowInsecureTls { get; set; } = true;
 
     private static string SettingsPath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OSM-Desktop", "settings.json");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OSM-Player", "settings.json");
 
     public static AppSettings Load()
     {
@@ -29,10 +26,7 @@ internal sealed class AppSettings
                 return JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
             }
         }
-        catch
-        {
-            // Fall back to default settings if unreadable.
-        }
+        catch { }
         return new AppSettings();
     }
 
@@ -45,26 +39,6 @@ internal sealed class AppSettings
             var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
             File.WriteAllText(SettingsPath, json);
         }
-        catch
-        {
-            // Ignore persistence errors on restricted filesystems.
-        }
-    }
-
-    public static string NormalizeUrl(string? raw)
-    {
-        var value = (raw ?? "").Trim();
-        if (string.IsNullOrEmpty(value)) return "";
-        if (!value.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-            !value.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-        {
-            value = "http://" + value;
-        }
-        if (Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
-            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
-        {
-            return uri.ToString().TrimEnd('/');
-        }
-        return "";
+        catch { }
     }
 }

@@ -1,36 +1,98 @@
+using Microsoft.Win32;
+using System.Text;
+using System.Text.Json;
+
 namespace OsmDesktop;
 
 internal static class Program
 {
-    internal static void Trace(string msg)
-    {
-        var path = Environment.GetEnvironmentVariable("OSM_DESKTOP_LOG");
-        if (string.IsNullOrEmpty(path)) return;
-        try { File.AppendAllText(path, $"{DateTime.Now:HH:mm:ss.fff} {msg}{Environment.NewLine}"); } catch { }
-    }
-
     [STAThread]
     private static void Main(string[] args)
     {
-        Trace("Main start");
         ApplicationConfiguration.Initialize();
-        Trace("AppConfig ok");
 
-        string? overrideUrl = null;
+        var settings = AppSettings.Load();
         string? smokeMedia = null;
         string? smokeReport = null;
+        string? protocolUri = null;
 
         for (var i = 0; i < args.Length; i++)
         {
-            if (args[i] == "--url" && i + 1 < args.Length)
-                overrideUrl = args[++i];
+            if (args[i] == "--port" && i + 1 < args.Length && int.TryParse(args[++i], out var port) && port is >= 1024 and <= 65535)
+                settings.ListenPort = port;
             else if (args[i] == "--smoke-media" && i + 1 < args.Length)
                 smokeMedia = args[++i];
             else if (args[i] == "--smoke-report" && i + 1 < args.Length)
                 smokeReport = args[++i];
+            else if (args[i].StartsWith("osm-player://", StringComparison.OrdinalIgnoreCase))
+                protocolUri = args[i];
         }
 
-        var settings = AppSettings.Load();
-        Application.Run(new MainForm(settings, overrideUrl, smokeMedia, smokeReport));
+        if (string.IsNullOrWhiteSpace(smokeMedia))
+            RegisterProtocolHandler();
+
+        var initialCommand = TryDecodeProtocolPlay(protocolUri);
+
+        // Keep single tray instance per port; forward protocol play to existing instance if already running.
+        using var mutex = new Mutex(true, $"Local\\OSM-Player-{settings.ListenPort}", out var createdNew);
+        if (!createdNew)
+        {
+            if (initialCommand != null)
+                ForwardToRunningInstance(settings.ListenPort, initialCommand);
+            return;
+        }
+
+        Application.Run(new TrayApplicationContext(settings, smokeMedia, smokeReport, initialCommand));
+    }
+
+    private static void RegisterProtocolHandler()
+    {
+        try
+        {
+            var exe = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(exe)) return;
+            using var root = Registry.CurrentUser.CreateSubKey(@"Software\Classes\osm-player");
+            root.SetValue("", "URL:OSM Player Protocol");
+            root.SetValue("URL Protocol", "");
+            using var cmd = root.CreateSubKey(@"shell\open\command");
+            cmd.SetValue("", $"\"{exe}\" \"%1\"");
+        }
+        catch { }
+    }
+
+    private static BridgeMessage? TryDecodeProtocolPlay(string? rawUri)
+    {
+        if (string.IsNullOrWhiteSpace(rawUri) || !Uri.TryCreate(rawUri, UriKind.Absolute, out var uri))
+            return null;
+        var query = uri.Query.TrimStart('?');
+        foreach (var pair in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = pair.IndexOf('=');
+            if (eq <= 0) continue;
+            var key = Uri.UnescapeDataString(pair[..eq]);
+            if (!key.Equals("data", StringComparison.OrdinalIgnoreCase)) continue;
+            var b64 = Uri.UnescapeDataString(pair[(eq + 1)..]).Replace('-', '+').Replace('_', '/');
+            var pad = (4 - b64.Length % 4) % 4;
+            if (pad > 0) b64 += new string('=', pad);
+            try
+            {
+                var json = Encoding.UTF8.GetString(Convert.FromBase64String(b64));
+                return JsonSerializer.Deserialize<BridgeMessage>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            }
+            catch { return null; }
+        }
+        return null;
+    }
+
+    private static void ForwardToRunningInstance(int port, BridgeMessage command)
+    {
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+            var json = JsonSerializer.Serialize(command);
+            http.PostAsync($"http://127.0.0.1:{port}/play", new StringContent(json, Encoding.UTF8, "application/json"))
+                .GetAwaiter().GetResult();
+        }
+        catch { }
     }
 }
