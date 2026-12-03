@@ -60,6 +60,9 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private long _blurayGeneration;
     private bool _blurayLoading;
     private bool _blurayFallbackAttempted;
+    private PreviewBifStore? _previewBif;
+    private CancellationTokenSource? _previewCts;
+    private long _previewGeneration;
     private string _titleText = "OSM 硬解浮窗";
     private string _subtitleText = "";
     private string _currentLogoUrl = "";
@@ -102,6 +105,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     public MpvPlayer? Engine => _mpv;
     public BlurayDisc? ActiveBlurayDisc => _blurayDisc;
     public BlurayPlaylist? ActiveBlurayPlaylist => _activeBlurayPlaylist;
+    public int PreviewBifFrameCount => _previewBif?.FrameCount ?? 0;
     public int LinkedAudioHardSeekCount => _linkedAudio.HardSeekCount;
     public Rectangle VideoHostBounds => _videoHost.Bounds;
 
@@ -244,7 +248,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         var logoHandler = new HttpClientHandler();
         if (settings.AllowInsecureTls)
             logoHandler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
-        _logoHttp = new HttpClient(logoHandler) { Timeout = TimeSpan.FromSeconds(10) };
+        _logoHttp = new HttpClient(logoHandler) { Timeout = TimeSpan.FromSeconds(25) };
 
         _uiTimer = new System.Windows.Forms.Timer { Interval = 250 };
         _uiTimer.Tick += (_, _) => RefreshUiTick();
@@ -614,6 +618,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _keepTitleText = command.KeepTitleText == true;
         _overlay.SetTitleLogo(null);
         UpdateTitleLogo(command.LogoUrl, _keepTitleText, command.Token);
+        StartPreviewBifLoad(command);
 
         if (WindowState == FormWindowState.Minimized)
         {
@@ -769,6 +774,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _linkedAudio.Reset(_mpv, _masterVolume, _masterMuted);
         _blurayMenuForm.HideMenu();
         CloseBlurayDisc();
+        ClearPreviewBif();
         _uiTimer.Stop();
         _linkedSyncTimer.Stop();
         _hideOverlayTimer.Stop();
@@ -815,6 +821,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _detailsForm.Dispose();
         _blurayMenuForm.Dispose();
         CloseBlurayDisc();
+        ClearPreviewBif();
         _logoHttp.Dispose();
         _mpv?.Dispose();
         _mpv = null;
@@ -1841,6 +1848,48 @@ internal sealed class PlayerForm : Form, IMessageFilter
         {
             // Keep clean text title when logo image cannot be loaded.
         }
+    }
+
+    private void StartPreviewBifLoad(BridgeMessage command)
+    {
+        ClearPreviewBif();
+        var bifUrl = PreviewBifStore.ResolveBifUrl(command);
+        if (string.IsNullOrWhiteSpace(bifUrl)) return;
+
+        var gen = Interlocked.Increment(ref _previewGeneration);
+        var cts = new CancellationTokenSource();
+        _previewCts = cts;
+        var token = command.Token;
+
+        _ = Task.Run(async () =>
+        {
+            var store = await PreviewBifStore.LoadFromUrlAsync(_logoHttp, bifUrl, token, cts.Token).ConfigureAwait(false);
+            if (store == null) return;
+            SafeBeginInvoke(() =>
+            {
+                if (Volatile.Read(ref _previewGeneration) != gen || _closingApp || _activePlay != command)
+                {
+                    store.Dispose();
+                    return;
+                }
+                _previewBif?.Dispose();
+                _previewBif = store;
+                _overlay.SetPreviewStore(store);
+                PushOverlayState();
+            });
+        });
+    }
+
+    private void ClearPreviewBif()
+    {
+        Interlocked.Increment(ref _previewGeneration);
+        try { _previewCts?.Cancel(); } catch { }
+        try { _previewCts?.Dispose(); } catch { }
+        _previewCts = null;
+        _overlay.SetPreviewStore(null);
+        var old = _previewBif;
+        _previewBif = null;
+        try { old?.Dispose(); } catch { }
     }
 
     private void ShowOverlay(string? message)

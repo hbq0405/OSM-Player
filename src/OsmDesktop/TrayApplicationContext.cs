@@ -320,6 +320,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             && GitHubUpdater.TryParseNewerVersion("v9.9.9", GitHubUpdater.CurrentVersion, out _)
             && !GitHubUpdater.TryParseNewerVersion($"v{GitHubUpdater.CurrentVersion.ToString(3)}", GitHubUpdater.CurrentVersion, out _);
 
+        var previewBifUrl = Environment.GetEnvironmentVariable("OSM_SMOKE_PREVIEW_BIF");
         var playBody = JsonSerializer.Serialize(new BridgeMessage
         {
             Type = "play",
@@ -327,6 +328,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             ItemId = "smoke-item",
             Title = isHttpUrl ? "Smoke Stream" : Path.GetFileName(targetUrl),
             Url = targetUrl,
+            PreviewBifUrl = string.IsNullOrWhiteSpace(previewBifUrl) ? null : previewBifUrl,
             Headers = isHttpUrl ? new Dictionary<string, string> { ["X-Emby-Token"] = "smoke-secret-tok" } : null,
             StartTime = 0,
             HasPrev = false,
@@ -424,6 +426,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             }
         }
 
+        var previewBifFrames = _player.PreviewBifFrameCount;
         using var stopRes = await http.PostAsync("/command",
             new StringContent("{\"type\":\"stop\",\"sessionId\":\"smoke-http-1\"}", System.Text.Encoding.UTF8, "application/json"));
         var stopOk = stopRes.IsSuccessStatusCode && !_player.Visible && !_player.IsOverlayVisible && !_player.IsFullscreen;
@@ -464,7 +467,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
             blurayDiscLoaded,
             blurayPlaylistCount,
             blurayMainPlaylist,
-            blurayChapterCount
+            blurayChapterCount,
+            previewBifFrames
         };
 
         if (!string.IsNullOrWhiteSpace(reportPath))

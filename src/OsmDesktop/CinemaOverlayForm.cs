@@ -54,6 +54,7 @@ internal sealed class CinemaOverlayForm : Form
 
     private CinemaOverlayState _state = new();
     private Image? _titleLogo;
+    private PreviewBifStore? _previewStore;
     private Rectangle _hostBounds;
     private RectangleF _scrubberRect;
     private RectangleF _volumeRect;
@@ -131,6 +132,12 @@ internal sealed class CinemaOverlayForm : Form
         var old = _titleLogo;
         _titleLogo = logo;
         old?.Dispose();
+        _dirty = true;
+    }
+
+    public void SetPreviewStore(PreviewBifStore? store)
+    {
+        _previewStore = store;
         _dirty = true;
     }
 
@@ -724,18 +731,26 @@ internal sealed class CinemaOverlayForm : Form
                     }
                 }
 
-                // Hover preview fill + floating timestamp pill
-                if (scrubHovered && _mousePos.X >= _scrubberRect.X && _mousePos.X <= _scrubberRect.Right)
+                // Hover / drag preview fill + floating thumbnail card (if BIF available) or timestamp pill
+                var showScrubPreview = _draggingScrubber || (scrubHovered && _mousePos.X >= _scrubberRect.X && _mousePos.X <= _scrubberRect.Right);
+                if (showScrubPreview)
                 {
-                    var hRatio = Math.Clamp((_mousePos.X - _scrubberRect.X) / _scrubberRect.Width, 0f, 1f);
-                    var hx = _scrubberRect.Width * hRatio;
-                    if (hx > 1f)
+                    var hRatio = _draggingScrubber
+                        ? (float)Math.Clamp(_scrubPreviewPos / _state.Duration, 0.0, 1.0)
+                        : Math.Clamp((_mousePos.X - _scrubberRect.X) / _scrubberRect.Width, 0f, 1f);
+                    var previewX = _scrubberRect.X + _scrubberRect.Width * hRatio;
+                    if (!_draggingScrubber)
                     {
-                        using var hb = new SolidBrush(Color.FromArgb(72, 255, 255, 255));
-                        using var hp = CreatePillPath(_scrubberRect.X, trackY, hx, trackH);
-                        g.FillPath(hb, hp);
+                        var hx = _scrubberRect.Width * hRatio;
+                        if (hx > 1f)
+                        {
+                            using var hb = new SolidBrush(Color.FromArgb(72, 255, 255, 255));
+                            using var hp = CreatePillPath(_scrubberRect.X, trackY, hx, trackH);
+                            g.FillPath(hb, hp);
+                        }
                     }
-                    var hoverSec = hRatio * _state.Duration;
+
+                    var hoverSec = _draggingScrubber ? _scrubPreviewPos : hRatio * _state.Duration;
                     var hoverChap = _state.Chapters.FirstOrDefault(c => hoverSec >= c.Start && hoverSec <= c.End);
                     var hoverBdChap = hoverChap == null && _state.BlurayChapters.Count > 1
                         ? _state.BlurayChapters.LastOrDefault(c => hoverSec >= c.StartSeconds)
@@ -745,16 +760,64 @@ internal sealed class CinemaOverlayForm : Form
                         : hoverBdChap != null
                             ? $"{hoverBdChap.Title} · {PlayerTheme.FormatTime(hoverSec)}"
                             : PlayerTheme.FormatTime(hoverSec);
+
+                    var previewImg = _previewStore?.GetFrameAt(hoverSec);
                     using var tipFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
-                    var ts = g.MeasureString(hoverTip, tipFont);
-                    var pw = ts.Width + 12f;
-                    var ph = ts.Height + 4f;
-                    var px = Math.Clamp(_mousePos.X - pw / 2f, _scrubberRect.X, Math.Max(_scrubberRect.X, _scrubberRect.Right - pw));
-                    var py = trackY - ph - 9f;
-                    using var tipBg = new SolidBrush(Color.FromArgb(225, 18, 22, 24));
-                    using var tipPath = CreatePillPath(px, py, pw, ph);
-                    g.FillPath(tipBg, tipPath);
-                    g.DrawString(hoverTip, tipFont, Brushes.White, px + 6f, py + 2f);
+                    if (previewImg != null && previewImg.Width > 0 && previewImg.Height > 0)
+                    {
+                        var maxW = _state.Fullscreen ? 224f : compact ? 132f : 176f;
+                        var maxH = _state.Fullscreen ? 126f : compact ? 74f : 99f;
+                        var scale = Math.Min(maxW / previewImg.Width, maxH / previewImg.Height);
+                        var cardW = Math.Max(76f, previewImg.Width * scale);
+                        var cardH = Math.Max(44f, previewImg.Height * scale);
+                        var px = Math.Clamp(previewX - cardW / 2f, _scrubberRect.X, Math.Max(_scrubberRect.X, _scrubberRect.Right - cardW));
+                        var py = Math.Max(10f, trackY - cardH - 12f);
+                        var cardRect = new RectangleF(px, py, cardW, cardH);
+
+                        using (var shadowPath = CreateRoundedRect(px + 1f, py + 3f, cardW, cardH, 8f))
+                        using (var shadowBrush = new SolidBrush(Color.FromArgb(145, 0, 0, 0)))
+                            g.FillPath(shadowBrush, shadowPath);
+
+                        using (var cardPath = CreateRoundedRect(px, py, cardW, cardH, 8f))
+                        {
+                            var stateSave = g.Save();
+                            g.SetClip(cardPath);
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.DrawImage(previewImg, cardRect);
+
+                            var footH = Math.Min(26f, cardH * 0.42f);
+                            var footRect = new RectangleF(px, py + cardH - footH, cardW, footH);
+                            using (var footGrad = new LinearGradientBrush(
+                                new PointF(px, footRect.Top),
+                                new PointF(px, footRect.Bottom),
+                                Color.FromArgb(0, 0, 0, 0),
+                                Color.FromArgb(215, 0, 0, 0)))
+                            {
+                                g.FillRectangle(footGrad, footRect);
+                            }
+
+                            var ts = g.MeasureString(hoverTip, tipFont);
+                            var tx = px + Math.Max(4f, (cardW - ts.Width) / 2f);
+                            var ty = py + cardH - ts.Height - 3f;
+                            DrawShadowText(g, hoverTip, tipFont, Color.White, tx, ty, cardW - 8f);
+                            g.Restore(stateSave);
+
+                            using var borderPen = new Pen(Color.FromArgb(150, 255, 255, 255), 1.2f);
+                            g.DrawPath(borderPen, cardPath);
+                        }
+                    }
+                    else
+                    {
+                        var ts = g.MeasureString(hoverTip, tipFont);
+                        var pw = ts.Width + 12f;
+                        var ph = ts.Height + 4f;
+                        var px = Math.Clamp(previewX - pw / 2f, _scrubberRect.X, Math.Max(_scrubberRect.X, _scrubberRect.Right - pw));
+                        var py = trackY - ph - 9f;
+                        using var tipBg = new SolidBrush(Color.FromArgb(225, 18, 22, 24));
+                        using var tipPath = CreatePillPath(px, py, pw, ph);
+                        g.FillPath(tipBg, tipPath);
+                        g.DrawString(hoverTip, tipFont, Brushes.White, px + 6f, py + 2f);
+                    }
                 }
 
                 // Active progress fill (OSM theme accent!) + crisp Hills white thumb

@@ -49,6 +49,9 @@ internal sealed class BridgeMessage
     [JsonPropertyName("url")]
     public string? Url { get; set; }
 
+    [JsonPropertyName("previewBifUrl")]
+    public string? PreviewBifUrl { get; set; }
+
     [JsonPropertyName("container")]
     public string? Container { get; set; }
 
