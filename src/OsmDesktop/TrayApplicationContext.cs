@@ -123,6 +123,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 _ = OnUpdateMenuClickAsync();
         };
 
+        if (string.IsNullOrWhiteSpace(smokeMedia) && IsAutoStartEnabled())
+            SetAutoStart(true); // Keep auto-start path synced if user moved OSM-Player.exe.
+
         if (!string.IsNullOrWhiteSpace(smokeMedia))
         {
             _ = RunSmokeAsync(smokeMedia, smokeReport);

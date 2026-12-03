@@ -239,6 +239,17 @@ internal sealed class GitHubUpdater : IDisposable
         var exePath = Environment.ProcessPath ?? Path.Combine(appDir, "OSM-Player.exe");
         var pid = Environment.ProcessId;
         var scriptPath = Path.Combine(workRoot, "apply-update.ps1");
+        var errorLogPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "OSM-Player",
+            "updates",
+            "last-update-error.txt");
+        var needsElevation = !CanWriteDirectory(appDir);
+
+        // When elevated via UAC, relaunch via explorer.exe so the restarted player runs at normal user integrity.
+        var relaunchCmd = needsElevation
+            ? $"Start-Process -FilePath \"explorer.exe\" -ArgumentList '\"{exePath}\"'"
+            : $"Start-Process -FilePath \"{exePath}\"";
 
         var script = $$"""
             $ErrorActionPreference = 'Stop'
@@ -247,31 +258,73 @@ internal sealed class GitHubUpdater : IDisposable
               Start-Sleep -Milliseconds 250
             }
             Start-Sleep -Milliseconds 400
-            for ($attempt = 0; $attempt -lt 10; $attempt++) {
+            $copied = $false
+            $lastErr = ''
+            for ($attempt = 0; $attempt -lt 12; $attempt++) {
               try {
                 Copy-Item -Path "{{stageDir}}\*" -Destination "{{appDir}}" -Recurse -Force
+                $copied = $true
                 break
               } catch {
+                $lastErr = $_.Exception.Message
                 Start-Sleep -Milliseconds 350
               }
             }
-            Start-Process -FilePath "{{exePath}}"
+            if (-not $copied) {
+              Set-Content -Path "{{errorLogPath}}" -Value $lastErr -Encoding UTF8
+            } elseif (Test-Path "{{errorLogPath}}") {
+              Remove-Item -Path "{{errorLogPath}}" -Force -ErrorAction SilentlyContinue
+            }
+            {{relaunchCmd}}
             """;
         // Write UTF-8 with BOM so Windows PowerShell 5.1 handles non-ASCII paths cleanly.
         await File.WriteAllTextAsync(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct);
 
         if (launchSwapper)
         {
-            Process.Start(new ProcessStartInfo
+            var args = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"";
+            var psi = needsElevation
+                ? new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = args,
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    WindowStyle = ProcessWindowStyle.Hidden
+                }
+                : new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = args,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+            try
             {
-                FileName = "powershell.exe",
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
+                Process.Start(psi);
+            }
+            catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+            {
+                throw new InvalidOperationException("已取消管理员权限授权，无法写入当前受保护目录（建议放到非 Program Files 目录以实现无弹窗静默更新）。");
+            }
         }
 
         return scriptPath;
+    }
+
+    internal static bool CanWriteDirectory(string dir)
+    {
+        try
+        {
+            var probe = Path.Combine(dir, $".osm-write-test-{Environment.ProcessId}.tmp");
+            File.WriteAllText(probe, "ok");
+            File.Delete(probe);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private string ApplyMirror(string url)
