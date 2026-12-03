@@ -11,11 +11,12 @@
     <RootNamespace>OsmDesktop</RootNamespace>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationIcon>Assets\osm-reel.ico</ApplicationIcon>
-    <Version>0.1.7</Version>
+    <Version>0.1.8</Version>
   </PropertyGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="Assets\osm-reel.ico" LogicalName="OsmDesktop.osm-reel.ico" />
+    <EmbeddedResource Include="Assets\osm-wordmark.png" LogicalName="OsmDesktop.osm-wordmark.png" />
   </ItemGroup>
 
   <ItemGroup Condition="Exists('..\..\native\mpv-2.dll')">

@@ -34,6 +34,15 @@ internal sealed class BridgeMessage
     [JsonPropertyName("title")]
     public string? Title { get; set; }
 
+    [JsonPropertyName("miniTitle")]
+    public string? MiniTitle { get; set; }
+
+    [JsonPropertyName("logoUrl")]
+    public string? LogoUrl { get; set; }
+
+    [JsonPropertyName("keepTitleText")]
+    public bool? KeepTitleText { get; set; }
+
     [JsonPropertyName("subtitle")]
     public string? Subtitle { get; set; }
 

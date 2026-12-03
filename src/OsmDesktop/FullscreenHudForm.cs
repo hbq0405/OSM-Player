@@ -2,11 +2,15 @@ namespace OsmDesktop;
 
 internal sealed class FullscreenHudForm : Form
 {
+    private readonly Panel _topRow;
+    private readonly PictureBox _logoBox;
     private readonly Label _titleLabel;
     private readonly Button _skipButton;
     private readonly Label _codecBadge;
-    private readonly Label _clockLabel;
     private readonly MediaScrubberControl _scrubber;
+    private Rectangle _lastScreenBounds;
+    private Image? _titleLogo;
+    private bool _keepTitleText;
     private readonly Label _currentLabel;
     private readonly Label _durationLabel;
     private readonly Button _prevButton;
@@ -57,21 +61,18 @@ internal sealed class FullscreenHudForm : Form
         Height = 118;
         Padding = new Padding(16, 10, 16, 10);
 
-        var topRow = new Panel
+        _topRow = new Panel
         {
             Dock = DockStyle.Top,
-            Height = 26,
+            Height = 28,
             BackColor = PlayerTheme.Surface
         };
 
-        _clockLabel = new Label
+        var topRight = new Panel
         {
             Dock = DockStyle.Right,
             AutoSize = true,
-            ForeColor = PlayerTheme.TextMuted,
-            Font = new Font("Consolas", 9.5f, FontStyle.Bold),
-            TextAlign = ContentAlignment.MiddleRight,
-            Padding = new Padding(8, 2, 0, 0)
+            BackColor = PlayerTheme.Surface
         };
 
         _codecBadge = new Label
@@ -81,7 +82,7 @@ internal sealed class FullscreenHudForm : Form
             ForeColor = PlayerTheme.Accent,
             Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
             TextAlign = ContentAlignment.MiddleRight,
-            Padding = new Padding(8, 3, 4, 0),
+            Padding = new Padding(8, 4, 0, 0),
             Text = "libmpv"
         };
 
@@ -91,6 +92,25 @@ internal sealed class FullscreenHudForm : Form
         _skipButton.ForeColor = Color.White;
         _skipButton.Visible = false;
         _skipButton.Click += (_, _) => { UserActivity?.Invoke(); SkipClicked?.Invoke(); };
+
+        topRight.Controls.Add(_skipButton);
+        topRight.Controls.Add(_codecBadge);
+
+        var titleStack = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = PlayerTheme.Surface
+        };
+
+        _logoBox = new PictureBox
+        {
+            Dock = DockStyle.Top,
+            Height = 42,
+            SizeMode = PictureBoxSizeMode.Zoom,
+            BackColor = Color.Transparent,
+            Visible = false
+        };
+        _logoBox.Paint += OnLogoPaint;
 
         _titleLabel = new Label
         {
@@ -102,10 +122,11 @@ internal sealed class FullscreenHudForm : Form
             Text = "OSM 硬解播放"
         };
 
-        topRow.Controls.Add(_titleLabel);
-        topRow.Controls.Add(_skipButton);
-        topRow.Controls.Add(_codecBadge);
-        topRow.Controls.Add(_clockLabel);
+        titleStack.Controls.Add(_titleLabel);
+        titleStack.Controls.Add(_logoBox);
+
+        _topRow.Controls.Add(titleStack);
+        _topRow.Controls.Add(topRight);
 
         var timelineRow = new Panel
         {
@@ -227,7 +248,7 @@ internal sealed class FullscreenHudForm : Form
 
         Controls.Add(buttonRow);
         Controls.Add(timelineRow);
-        Controls.Add(topRow);
+        Controls.Add(_topRow);
 
         MouseMove += (_, _) => UserActivity?.Invoke();
     }
@@ -259,8 +280,59 @@ internal sealed class FullscreenHudForm : Form
         _volumeSlider.Invalidate();
     }
 
+    public void SetTitleLogo(Image? logo, bool keepTitleText)
+    {
+        var previous = _titleLogo;
+        _titleLogo = logo;
+        _keepTitleText = keepTitleText;
+        previous?.Dispose();
+
+        var hasLogo = _titleLogo != null;
+        _logoBox.Visible = hasLogo;
+        _titleLabel.Visible = !hasLogo || _keepTitleText;
+
+        if (!hasLogo)
+        {
+            _topRow.Height = 28;
+            Height = 118;
+        }
+        else if (_keepTitleText)
+        {
+            _logoBox.Height = 40;
+            _topRow.Height = 64;
+            Height = 154;
+        }
+        else
+        {
+            _logoBox.Height = 46;
+            _topRow.Height = 48;
+            Height = 138;
+        }
+
+        _logoBox.Invalidate();
+        if (_lastScreenBounds.Width > 0)
+            PositionOnScreen(_lastScreenBounds);
+    }
+
+    private void OnLogoPaint(object? sender, PaintEventArgs e)
+    {
+        e.Graphics.Clear(PlayerTheme.Surface);
+        if (_titleLogo == null || _titleLogo.Width <= 0 || _titleLogo.Height <= 0) return;
+        e.Graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        var maxH = Math.Max(1, _logoBox.Height - 2);
+        var maxW = Math.Max(1, Math.Min(_logoBox.Width, 360));
+        var scale = Math.Min((float)maxW / _titleLogo.Width, (float)maxH / _titleLogo.Height);
+        var drawW = Math.Max(1f, _titleLogo.Width * scale);
+        var drawH = Math.Max(1f, _titleLogo.Height * scale);
+        // Left-aligned matching DetailTitle.vue object-position: left bottom
+        var y = Math.Max(0f, (_logoBox.Height - drawH) / 2f);
+        e.Graphics.DrawImage(_titleLogo, 0f, y, drawW, drawH);
+    }
+
     public void PositionOnScreen(Rectangle screenBounds)
     {
+        _lastScreenBounds = screenBounds;
         var w = Math.Min(1160, Math.Max(680, screenBounds.Width - 64));
         var x = screenBounds.Left + (screenBounds.Width - w) / 2;
         var y = screenBounds.Bottom - Height - 22;
@@ -287,7 +359,6 @@ internal sealed class FullscreenHudForm : Form
     {
         _titleLabel.Text = title;
         _codecBadge.Text = codecBadge;
-        _clockLabel.Text = DateTime.Now.ToString("HH:mm");
         _scrubber.SetProgress(position, duration);
         _currentLabel.Text = PlayerTheme.FormatTime(position);
         _durationLabel.Text = PlayerTheme.FormatTime(duration);
@@ -312,6 +383,16 @@ internal sealed class FullscreenHudForm : Form
         }
         _prevButton.Visible = hasPrev;
         _nextButton.Visible = hasNext;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _titleLogo?.Dispose();
+            _titleLogo = null;
+        }
+        base.Dispose(disposing);
     }
 }
 

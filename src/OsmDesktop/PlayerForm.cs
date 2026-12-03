@@ -45,7 +45,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private readonly Button _miniCloseButton;
     private readonly Label _statusOverlay;
     private readonly FullscreenHudForm _hud;
+    private readonly FullscreenHeaderOverlayForm _headerOverlay;
+    private readonly BufferingOverlayForm _bufferingOverlay;
     private readonly PlaybackDetailsForm _detailsForm;
+    private readonly HttpClient _logoHttp;
     private readonly System.Windows.Forms.Timer _uiTimer;
     private readonly System.Windows.Forms.Timer _linkedSyncTimer;
     private readonly System.Windows.Forms.Timer _hideHudTimer;
@@ -53,6 +56,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     private MpvPlayer? _mpv;
     private BridgeMessage? _activePlay;
+    private string _fullscreenTitle = "OSM 硬解播放";
+    private string _currentLogoUrl = "";
+    private bool _keepTitleText;
+    private long _logoGeneration;
     private List<ChapterRegion> _chapters = new();
     private int _skipMode;
     private bool _introAutoSkipped;
@@ -289,6 +296,12 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _hud.UserActivity += WakeFullscreenHud;
 
         _detailsForm = new PlaybackDetailsForm();
+        _headerOverlay = new FullscreenHeaderOverlayForm();
+        _bufferingOverlay = new BufferingOverlayForm();
+        var logoHandler = new HttpClientHandler();
+        if (settings.AllowInsecureTls)
+            logoHandler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
+        _logoHttp = new HttpClient(logoHandler) { Timeout = TimeSpan.FromSeconds(10) };
 
         _uiTimer = new System.Windows.Forms.Timer { Interval = 250 };
         _uiTimer.Tick += (_, _) => RefreshUiTick();
@@ -307,6 +320,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             if (_isFullscreen && Visible && !_menuOpen && !(_mpv?.Paused ?? false) && !_hud.Bounds.Contains(Cursor.Position))
             {
                 _hud.Hide();
+                _headerOverlay.HideOverlay();
             }
         };
 
@@ -328,12 +342,21 @@ internal sealed class PlayerForm : Form, IMessageFilter
         Win32WindowEffects.SetRoundedCorners(Handle, !_isFullscreen);
     }
 
+    protected override void OnLocationChanged(EventArgs e)
+    {
+        base.OnLocationChanged(e);
+        if (_bufferingOverlay != null && _bufferingOverlay.Visible)
+            _bufferingOverlay.Reposition(VideoHostScreenBounds(), !_isFullscreen);
+    }
+
     protected override void OnSizeChanged(EventArgs e)
     {
         base.OnSizeChanged(e);
         if (_statusOverlay == null) return;
         CenterOverlay();
         PositionUpdateBanner();
+        if (_bufferingOverlay != null && _bufferingOverlay.Visible)
+            _bufferingOverlay.Reposition(VideoHostScreenBounds(), !_isFullscreen);
         if (!_isFullscreen && Visible && WindowState == FormWindowState.Normal)
         {
             _settings.FloatingWidth = Width;
@@ -537,10 +560,16 @@ internal sealed class PlayerForm : Form, IMessageFilter
         ApplyAccentColor(command.AccentColor);
 
         var titleText = string.IsNullOrWhiteSpace(command.Title) ? "OSM 硬解浮窗" : command.Title;
-        _miniTitle.Text = titleText;
+        var miniText = string.IsNullOrWhiteSpace(command.MiniTitle) ? titleText : command.MiniTitle;
+        _fullscreenTitle = titleText;
+        _miniTitle.Text = miniText;
         Text = titleText;
         _miniPrevButton.Visible = command.HasPrev;
         _miniNextButton.Visible = command.HasNext;
+        _currentLogoUrl = "";
+        _keepTitleText = command.KeepTitleText == true;
+        _hud.SetTitleLogo(null, _keepTitleText);
+        UpdateTitleLogo(command.LogoUrl, _keepTitleText, command.Token);
 
         if (!Visible)
         {
@@ -558,7 +587,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
             SetFullscreen(true);
 
         EnsureMpv();
-        ShowOverlay("正在加载硬解播放…");
+        ShowOverlay(null);
+        ShowBufferingSpinner("正在加载硬解播放…");
 
         if (command.Volume is >= 0 and <= 1.5)
         {
@@ -615,11 +645,14 @@ internal sealed class PlayerForm : Form, IMessageFilter
             case "metadata":
                 if (!string.IsNullOrWhiteSpace(command.Title))
                 {
-                    _miniTitle.Text = command.Title;
+                    _fullscreenTitle = command.Title;
+                    _miniTitle.Text = string.IsNullOrWhiteSpace(command.MiniTitle) ? command.Title : command.MiniTitle;
                     Text = command.Title;
                 }
                 if (!string.IsNullOrWhiteSpace(command.AccentColor))
                     ApplyAccentColor(command.AccentColor);
+                if (!string.IsNullOrWhiteSpace(command.LogoUrl))
+                    UpdateTitleLogo(command.LogoUrl, command.KeepTitleText ?? _keepTitleText, command.Token ?? _activePlay?.Token);
                 _miniPrevButton.Visible = command.HasPrev;
                 _miniNextButton.Visible = command.HasNext;
                 break;
@@ -673,7 +706,12 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _hideHudTimer.Stop();
         _clickToggleTimer.Stop();
         _mpv?.Stop();
+        _bufferingOverlay.HideLoading();
+        _headerOverlay.HideOverlay();
         _hud.Hide();
+        _hud.SetTitleLogo(null, false);
+        _currentLogoUrl = "";
+        Interlocked.Increment(ref _logoGeneration);
         _detailsForm.Hide();
         _showDetails = false;
         if (_isFullscreen) SetFullscreen(false);
@@ -695,8 +733,11 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _linkedAudio.Dispose();
         _reporter.Stop(_mpv?.CurrentTime ?? 0, (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration, completed: false);
         _reporter.Dispose();
+        _bufferingOverlay.Dispose();
+        _headerOverlay.Dispose();
         _hud.Dispose();
         _detailsForm.Dispose();
+        _logoHttp.Dispose();
         _mpv?.Dispose();
         _mpv = null;
     }
@@ -727,6 +768,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         {
             _hideHudTimer.Stop();
             _hud.Hide();
+            _headerOverlay.HideOverlay();
             _mpv?.SetCursorAutohide(false);
             _miniBar.Visible = true;
             TopMost = _pinnedTopMost;
@@ -752,6 +794,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _updateBannerAction.BackColor = PlayerTheme.Accent;
         _miniScrubber.Invalidate();
         _hud.RefreshAccent();
+        _headerOverlay.RefreshVisual();
         UpdateDanmakuButtonVisual();
         UpdateLinkedAudioButtonVisual();
     }
@@ -862,6 +905,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
             _hud.TopMost = true;
             _hud.Show(this);
         }
+        var reelRunning = _mpv != null && !_mpv.Paused && !_mpv.Buffering && _lastError == null;
+        _headerOverlay.ShowOnScreen(this, screen.Bounds, reelRunning);
         _hideHudTimer.Stop();
         if (!(_mpv?.Paused ?? false) && !_menuOpen)
             _hideHudTimer.Start();
@@ -895,6 +940,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     {
         if (_mpv == null || _activePlay == null) return;
         ShowOverlay(null);
+        _bufferingOverlay.HideLoading();
 
         if (_activePlay.AudioOrdinal is >= 0)
             _mpv.SetAudioTrack((_activePlay.AudioOrdinal.Value + 1).ToString());
@@ -930,6 +976,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private void OnPlaybackError(string message)
     {
         _lastError = message;
+        _bufferingOverlay.HideLoading();
         ShowOverlay(message);
     }
 
@@ -969,12 +1016,18 @@ internal sealed class PlayerForm : Form, IMessageFilter
         }
 
         if (_lastError == null)
-            ShowOverlay(_mpv.Buffering ? "正在缓冲…" : null);
+        {
+            ShowOverlay(null);
+            if (_mpv.Buffering)
+                ShowBufferingSpinner(_mpv.FileIsLoaded ? "正在缓冲…" : "正在加载硬解播放…");
+            else
+                _bufferingOverlay.HideLoading();
+        }
 
         if (_isFullscreen)
         {
             _hud.UpdateState(
-                _miniTitle.Text,
+                _fullscreenTitle,
                 FormatCodecBadge(),
                 pos,
                 dur,
@@ -990,6 +1043,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 skipLabel,
                 _miniPrevButton.Visible,
                 _miniNextButton.Visible);
+            var reelRunning = !_mpv.Paused && !_mpv.Buffering && _lastError == null;
+            _headerOverlay.UpdatePlaybackState(reelRunning);
         }
 
         if (_showDetails && _detailsForm.Visible)
@@ -1366,6 +1421,60 @@ internal sealed class PlayerForm : Form, IMessageFilter
         };
         var pref = menu.GetPreferredSize(Size.Empty);
         menu.Show(anchor, new Point(Math.Min(0, anchor.Width - pref.Width), -pref.Height - 4));
+    }
+
+    private Rectangle VideoHostScreenBounds()
+    {
+        if (!_videoHost.IsHandleCreated) return Bounds;
+        return _videoHost.RectangleToScreen(_videoHost.ClientRectangle);
+    }
+
+    private void ShowBufferingSpinner(string message)
+    {
+        if (!Visible || _closingApp) return;
+        _bufferingOverlay.ShowLoading(this, VideoHostScreenBounds(), message, compact: !_isFullscreen);
+    }
+
+    private void UpdateTitleLogo(string? logoUrl, bool keepTitleText, string? token)
+    {
+        _keepTitleText = keepTitleText;
+        var clean = (logoUrl ?? "").Trim();
+        if (string.IsNullOrEmpty(clean) || string.Equals(clean, _currentLogoUrl, StringComparison.Ordinal))
+            return;
+        _currentLogoUrl = clean;
+        var gen = Interlocked.Increment(ref _logoGeneration);
+        _ = LoadTitleLogoAsync(clean, keepTitleText, token, gen);
+    }
+
+    private async Task LoadTitleLogoAsync(string url, bool keepTitleText, string? token, long generation)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.TryAddWithoutValidation("X-Emby-Token", token);
+            using var res = await _logoHttp.SendAsync(req);
+            if (!res.IsSuccessStatusCode) return;
+            var bytes = await res.Content.ReadAsByteArrayAsync();
+            if (bytes.Length == 0 || Volatile.Read(ref _logoGeneration) != generation || _closingApp) return;
+
+            using var ms = new MemoryStream(bytes);
+            using var decoded = Image.FromStream(ms);
+            var copy = new Bitmap(decoded);
+            SafeBeginInvoke(() =>
+            {
+                if (Volatile.Read(ref _logoGeneration) != generation || _closingApp)
+                {
+                    copy.Dispose();
+                    return;
+                }
+                _hud.SetTitleLogo(copy, keepTitleText);
+            });
+        }
+        catch
+        {
+            // Keep text title cleanly when logo image cannot be loaded.
+        }
     }
 
     private void ShowOverlay(string? message)
