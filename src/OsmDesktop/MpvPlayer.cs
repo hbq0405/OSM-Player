@@ -84,8 +84,10 @@ internal sealed class MpvPlayer : IDisposable
             SetOption("vo", "null");
             SetOption("vid", "no");
             SetOption("hr-seek", "yes");
-            SetOption("audio-pitch-correction", "yes");
-            SetOption("demuxer-readahead-secs", "180");
+            SetOption("audio-buffer", "0.5");
+            SetOption("cache-pause-initial", "yes");
+            SetOption("cache-pause-wait", "0.8");
+            SetOption("demuxer-readahead-secs", "300");
         }
         else
         {
