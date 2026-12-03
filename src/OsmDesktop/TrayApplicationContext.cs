@@ -53,7 +53,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
         };
         _updateCheckTimer.Tick += (_, _) => _ = CheckUpdateSilentlyAsync(initialDelayMs: 0, allowRetry: false);
 
-        _icon = BuildTrayIcon();
+        _icon = LoadOsmReelIcon();
+        _player.Icon = _icon;
+        _updateToast.Icon = _icon;
 
         _statusItem = new ToolStripMenuItem($"OSM 浮窗挂件 v{GitHubUpdater.CurrentVersion.ToString(3)}") { Enabled = false };
         _relay.StatusChanged += () =>
@@ -100,7 +102,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _trayIcon = new NotifyIcon
         {
             Icon = _icon,
-            Text = $"OSM 浮窗硬解挂件 (127.0.0.1:{settings.ListenPort})",
+            Text = FormatTrayTooltip(null),
             ContextMenuStrip = menu,
             Visible = string.IsNullOrWhiteSpace(smokeMedia)
         };
@@ -160,8 +162,17 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void UpdateTrayStatus()
     {
         var count = _relay.ConnectedCount;
-        var suffix = count > 0 ? $" · 已配对 {count} 站（零弹窗）" : $" · 127.0.0.1:{_settings.ListenPort}";
+        var suffix = count > 0 ? $" · 已配对 {count} 站（零弹窗）" : " · 就绪";
         _statusItem.Text = $"OSM 浮窗挂件 v{GitHubUpdater.CurrentVersion.ToString(3)}{suffix}";
+    }
+
+    private static string FormatTrayTooltip(string? availableTag)
+    {
+        var cur = $"v{GitHubUpdater.CurrentVersion.ToString(3)}";
+        var text = string.IsNullOrWhiteSpace(availableTag)
+            ? $"OSM 浮窗硬解挂件 ({cur})"
+            : $"OSM 浮窗硬解挂件 ({cur} · 有新版本 {availableTag})";
+        return text.Length <= 63 ? text : text[..63];
     }
 
     private async Task CheckUpdateSilentlyAsync(int initialDelayMs, bool allowRetry)
@@ -208,8 +219,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         _updateItem.Text = $"★ 发现新版本 {release.TagName} · 点击立即更新";
         _updateItem.Font = new Font(_updateItem.Font, FontStyle.Bold);
-        var tipText = $"OSM 浮窗挂件 (新版本 {release.TagName} 可用)";
-        _trayIcon.Text = tipText.Length <= 63 ? tipText : tipText[..63];
+        _trayIcon.Text = FormatTrayTooltip(release.TagName);
 
         _player.SetAvailableUpdate(release.TagName);
 
@@ -453,16 +463,41 @@ internal sealed class TrayApplicationContext : ApplicationContext
         catch { }
     }
 
-    private static Icon BuildTrayIcon()
+    private static Icon LoadOsmReelIcon()
     {
+        try
+        {
+            using var stream = typeof(TrayApplicationContext).Assembly.GetManifestResourceStream("OsmDesktop.osm-reel.ico");
+            if (stream != null)
+                return new Icon(stream, new Size(32, 32));
+        }
+        catch { }
+
+        try
+        {
+            var exe = Environment.ProcessPath;
+            if (!string.IsNullOrWhiteSpace(exe))
+            {
+                var extracted = Icon.ExtractAssociatedIcon(exe);
+                if (extracted != null) return extracted;
+            }
+        }
+        catch { }
+
+        // Vector fallback: exact OSM film reel (etkn-logo.svg, #6377da)
         using var bmp = new Bitmap(32, 32);
         using var g = Graphics.FromImage(bmp);
         g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.Clear(Color.Transparent);
-        using var bg = new SolidBrush(Color.FromArgb(24, 160, 88));
-        g.FillEllipse(bg, 2, 2, 28, 28);
-        using var fg = new SolidBrush(Color.White);
-        g.FillPolygon(fg, new[] { new Point(13, 10), new Point(13, 22), new Point(23, 16) });
+        var s = 32f / 24f;
+        using var path = new GraphicsPath(FillMode.Alternate);
+        path.AddEllipse(1.5f * s, 1.5f * s, 21f * s, 21f * s);
+        foreach (var (cx, cy) in new[] { (12.0f, 6.55f), (17.18f, 10.32f), (15.20f, 16.41f), (8.80f, 16.41f), (6.82f, 10.32f) })
+            path.AddEllipse((cx - 2.05f) * s, (cy - 2.05f) * s, 4.1f * s, 4.1f * s);
+        path.AddEllipse(10.85f * s, 10.85f * s, 2.3f * s, 2.3f * s);
+        using var brush = new SolidBrush(Color.FromArgb(0x63, 0x77, 0xda));
+        g.FillPath(brush, path);
         return Icon.FromHandle(bmp.GetHicon());
     }
 

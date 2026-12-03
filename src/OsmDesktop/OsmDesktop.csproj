@@ -10,8 +10,13 @@
     <AssemblyName>OSM-Player</AssemblyName>
     <RootNamespace>OsmDesktop</RootNamespace>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>0.1.5</Version>
+    <ApplicationIcon>Assets\osm-reel.ico</ApplicationIcon>
+    <Version>0.1.6</Version>
   </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\osm-reel.ico" LogicalName="OsmDesktop.osm-reel.ico" />
+  </ItemGroup>
 
   <ItemGroup Condition="Exists('..\..\native\mpv-2.dll')">
     <Content Include="..\..\native\mpv-2.dll" Link="mpv-2.dll">
