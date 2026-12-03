@@ -1,4 +1,3 @@
-using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 
 namespace OsmDesktop;
@@ -6,6 +5,7 @@ namespace OsmDesktop;
 internal sealed class PlayerForm : Form, IMessageFilter
 {
     private const int WmLButtonDown = 0x0201;
+    private const int WmLButtonUp = 0x0202;
     private const int WmLButtonDblClk = 0x0203;
     private const int WmMouseMove = 0x0200;
     private const int WmMouseWheel = 0x020A;
@@ -20,43 +20,40 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private const int HtBottomLeft = 16;
     private const int HtBottomRight = 17;
 
-    private static readonly Color SurfaceColor = Color.FromArgb(23, 27, 26);
-    private static readonly Color HeaderColor = Color.FromArgb(18, 22, 21);
-    private static readonly Color BorderColor = Color.FromArgb(52, 61, 58);
-    private static readonly Color AccentColor = Color.FromArgb(24, 160, 88);
-    private static readonly Color TextPrimary = Color.FromArgb(242, 245, 244);
-    private static readonly Color TextMuted = Color.FromArgb(158, 170, 166);
-
     private readonly AppSettings _settings;
     private readonly OsmSessionReporter _reporter;
-    private readonly Panel _headerBar;
-    private readonly Label _titleLabel;
-    private readonly Label _codecBadge;
-    private readonly Button _pinButton;
-    private readonly Button _fullscreenButton;
-    private readonly Button _closeButton;
     private readonly Panel _videoHost;
-    private readonly Panel _controlBar;
-    private readonly ProgressBarControl _scrubber;
-    private readonly Label _timeLabel;
-    private readonly Button _prevButton;
-    private readonly Button _playButton;
-    private readonly Button _nextButton;
-    private readonly Button _audioButton;
-    private readonly Button _subtitleButton;
-    private readonly Button _speedButton;
+    private readonly Panel _miniBar;
+    private readonly MediaScrubberControl _miniScrubber;
+    private readonly Label _miniTitle;
+    private readonly Button _miniPrevButton;
+    private readonly Button _miniPlayButton;
+    private readonly Button _miniNextButton;
+    private readonly Button _miniMuteButton;
+    private readonly Button _miniRotateButton;
+    private readonly Button _miniMoreButton;
+    private readonly Button _miniFullscreenButton;
+    private readonly Button _miniCloseButton;
     private readonly Label _statusOverlay;
+    private readonly FullscreenHudForm _hud;
+    private readonly PlaybackDetailsForm _detailsForm;
     private readonly System.Windows.Forms.Timer _uiTimer;
-    private readonly System.Windows.Forms.Timer _hideControlsTimer;
+    private readonly System.Windows.Forms.Timer _hideHudTimer;
     private readonly System.Windows.Forms.Timer _clickToggleTimer;
 
     private MpvPlayer? _mpv;
     private BridgeMessage? _activePlay;
     private bool _isFullscreen;
     private bool _pinnedTopMost;
+    private bool _showDetails;
+    private bool _menuOpen;
+    private Rectangle _savedFloatingBounds;
     private Point _dragStartScreen;
     private Point _dragStartForm;
-    private bool _dragging;
+    private bool _draggingTitle;
+    private bool _videoMouseDown;
+    private bool _videoDragging;
+    private Point _lastMouseScreen;
     private double _fallbackDuration;
     private string? _lastError;
     private bool _closingApp;
@@ -66,6 +63,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     public bool IsFullscreen => _isFullscreen;
     public bool IsPlayingActive => _activePlay != null && Visible;
     public MpvPlayer? Engine => _mpv;
+    public Rectangle VideoHostBounds => _videoHost.Bounds;
 
     public PlayerForm(AppSettings settings)
     {
@@ -77,67 +75,13 @@ internal sealed class PlayerForm : Form, IMessageFilter
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
-        BackColor = SurfaceColor;
-        ForeColor = TextPrimary;
+        BackColor = PlayerTheme.Surface;
+        ForeColor = PlayerTheme.TextPrimary;
         DoubleBuffered = true;
         KeyPreview = true;
-        MinimumSize = new Size(340, 232);
-        Size = new Size(Math.Clamp(settings.FloatingWidth, 340, 1280), Math.Clamp(settings.FloatingHeight, 232, 800));
-        Padding = new Padding(1);
-
-        _headerBar = new Panel
-        {
-            Dock = DockStyle.Top,
-            Height = 30,
-            BackColor = HeaderColor,
-            Padding = new Padding(8, 0, 4, 0)
-        };
-
-        var headerRight = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Right,
-            AutoSize = true,
-            WrapContents = false,
-            BackColor = HeaderColor,
-            Margin = Padding.Empty,
-            Padding = new Padding(0, 2, 0, 0)
-        };
-
-        _codecBadge = new Label
-        {
-            AutoSize = true,
-            ForeColor = AccentColor,
-            Font = new Font("Segoe UI", 8f, FontStyle.Bold),
-            Padding = new Padding(4, 5, 6, 0),
-            Text = "libmpv"
-        };
-
-        _pinButton = MakeIconButton("顶", "切换窗口置顶", 28);
-        _pinButton.Click += (_, _) => TogglePin();
-
-        _fullscreenButton = MakeIconButton("⛶", "全屏 / 退出全屏 (F)", 26);
-        _fullscreenButton.Click += (_, _) => SetFullscreen(!_isFullscreen);
-
-        _closeButton = MakeIconButton("×", "关闭浮窗播放", 26);
-        _closeButton.Click += (_, _) => StopAndHide(notifyWeb: true);
-
-        headerRight.Controls.AddRange([_codecBadge, _pinButton, _fullscreenButton, _closeButton]);
-
-        _titleLabel = new Label
-        {
-            Dock = DockStyle.Fill,
-            ForeColor = TextPrimary,
-            Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-            TextAlign = ContentAlignment.MiddleLeft,
-            AutoEllipsis = true,
-            Text = "OSM 硬解浮窗",
-            Cursor = Cursors.SizeAll
-        };
-
-        _headerBar.Controls.Add(_titleLabel);
-        _headerBar.Controls.Add(headerRight);
-        WireDrag(_headerBar);
-        WireDrag(_titleLabel);
+        MinimumSize = new Size(340, 210);
+        Size = new Size(Math.Clamp(settings.FloatingWidth, 340, 1280), Math.Clamp(settings.FloatingHeight, 210, 800));
+        Padding = Padding.Empty;
 
         _videoHost = new Panel
         {
@@ -148,105 +92,125 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _statusOverlay = new Label
         {
             AutoSize = true,
-            BackColor = Color.FromArgb(190, 12, 15, 14),
-            ForeColor = TextPrimary,
+            BackColor = Color.FromArgb(196, 12, 15, 14),
+            ForeColor = PlayerTheme.TextPrimary,
             Font = new Font("Segoe UI", 9f),
-            Padding = new Padding(10, 6, 10, 6),
+            Padding = new Padding(12, 7, 12, 7),
             Visible = false
         };
         _videoHost.Controls.Add(_statusOverlay);
 
-        _controlBar = new Panel
+        // Frameless mini bottom bar matching OSM Web .web-mini-controls
+        _miniBar = new Panel
         {
             Dock = DockStyle.Bottom,
-            Height = 56,
-            BackColor = SurfaceColor,
-            Padding = new Padding(8, 2, 8, 4)
+            Height = 52,
+            BackColor = PlayerTheme.Surface,
+            Padding = new Padding(10, 2, 6, 4)
         };
 
-        _scrubber = new ProgressBarControl
+        _miniScrubber = new MediaScrubberControl
         {
             Dock = DockStyle.Top,
-            Height = 16
+            Height = 14
         };
-        _scrubber.SeekRequested += seconds => _mpv?.SeekAbsolute(seconds);
+        _miniScrubber.SeekRequested += seconds => _mpv?.SeekAbsolute(seconds);
 
-        var buttonRow = new Panel
+        var miniRow = new Panel
         {
             Dock = DockStyle.Fill,
-            BackColor = SurfaceColor
+            BackColor = PlayerTheme.Surface
         };
 
-        var leftControls = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Left,
-            AutoSize = true,
-            WrapContents = false,
-            BackColor = SurfaceColor,
-            Padding = new Padding(0, 3, 0, 0)
-        };
-
-        _prevButton = MakeIconButton("⏮", "上一集", 28);
-        _prevButton.Click += (_, _) => ActionRequested?.Invoke("prev", _activePlay?.SessionId ?? "");
-
-        _playButton = MakeIconButton("⏸", "播放 / 暂停 (Space)", 30);
-        _playButton.Click += (_, _) => _mpv?.TogglePause();
-
-        _nextButton = MakeIconButton("⏭", "下一集", 28);
-        _nextButton.Click += (_, _) => ActionRequested?.Invoke("next", _activePlay?.SessionId ?? "");
-
-        _timeLabel = new Label
-        {
-            AutoSize = true,
-            ForeColor = TextMuted,
-            Font = new Font("Consolas", 8.5f),
-            Padding = new Padding(6, 7, 0, 0),
-            Text = "00:00 / 00:00"
-        };
-
-        leftControls.Controls.AddRange([_prevButton, _playButton, _nextButton, _timeLabel]);
-
-        var rightControls = new FlowLayoutPanel
+        var miniButtons = new FlowLayoutPanel
         {
             Dock = DockStyle.Right,
             AutoSize = true,
             WrapContents = false,
-            BackColor = SurfaceColor,
-            Padding = new Padding(0, 3, 0, 0)
+            BackColor = PlayerTheme.Surface,
+            Padding = new Padding(0, 2, 0, 0)
         };
 
-        _audioButton = MakeTextButton("音轨", "选择音轨");
-        _audioButton.Click += (_, _) => ShowAudioMenu();
+        _miniPrevButton = PlayerTheme.MakeButton("⏮", "上一集", 28, 30, 9.5f);
+        _miniPrevButton.Click += (_, _) => ActionRequested?.Invoke("prev", _activePlay?.SessionId ?? "");
 
-        _subtitleButton = MakeTextButton("字幕", "选择字幕");
-        _subtitleButton.Click += (_, _) => ShowSubtitleMenu();
+        _miniPlayButton = PlayerTheme.MakeButton("⏸", "播放 / 暂停 (Space)", 30, 30, 10.5f);
+        _miniPlayButton.Click += (_, _) => _mpv?.TogglePause();
 
-        _speedButton = MakeTextButton("1×", "播放倍速");
-        _speedButton.Click += (_, _) => ShowSpeedMenu();
+        _miniNextButton = PlayerTheme.MakeButton("⏭", "下一集", 28, 30, 9.5f);
+        _miniNextButton.Click += (_, _) => ActionRequested?.Invoke("next", _activePlay?.SessionId ?? "");
 
-        rightControls.Controls.AddRange([_audioButton, _subtitleButton, _speedButton]);
+        _miniMuteButton = PlayerTheme.MakeButton("🔊", "静音 (M) · 滚轮调音量", 28, 30, 9.5f);
+        _miniMuteButton.Click += (_, _) => _mpv?.ToggleMute();
 
-        buttonRow.Controls.Add(leftControls);
-        buttonRow.Controls.Add(rightControls);
+        _miniRotateButton = PlayerTheme.MakeButton("↻", "顺时针旋转 90° (R)", 28, 30, 10.5f);
+        _miniRotateButton.Click += (_, _) => _mpv?.Rotate90();
 
-        _controlBar.Controls.Add(buttonRow);
-        _controlBar.Controls.Add(_scrubber);
+        _miniMoreButton = PlayerTheme.MakeButton("⋯", "音轨 / 字幕 / 倍速 / 置顶 / 详情", 28, 30, 11f);
+        _miniMoreButton.Click += (_, _) => ShowUnifiedMoreMenu(_miniMoreButton);
+
+        _miniFullscreenButton = PlayerTheme.MakeButton("⛶", "真全屏 (F / 双击画面)", 28, 30, 10f);
+        _miniFullscreenButton.Click += (_, _) => SetFullscreen(true);
+
+        _miniCloseButton = PlayerTheme.MakeButton("×", "关闭浮窗播放", 28, 30, 11.5f);
+        _miniCloseButton.Click += (_, _) => StopAndHide(notifyWeb: true);
+
+        miniButtons.Controls.AddRange([
+            _miniPrevButton, _miniPlayButton, _miniNextButton,
+            _miniMuteButton, _miniRotateButton, _miniMoreButton,
+            _miniFullscreenButton, _miniCloseButton
+        ]);
+
+        _miniTitle = new Label
+        {
+            Dock = DockStyle.Fill,
+            ForeColor = PlayerTheme.TextPrimary,
+            Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoEllipsis = true,
+            Text = "OSM 硬解浮窗",
+            Cursor = Cursors.SizeAll,
+            Padding = new Padding(0, 2, 6, 0)
+        };
+        WireMiniDrag(_miniTitle);
+
+        miniRow.Controls.Add(_miniTitle);
+        miniRow.Controls.Add(miniButtons);
+
+        _miniBar.Controls.Add(miniRow);
+        _miniBar.Controls.Add(_miniScrubber);
 
         Controls.Add(_videoHost);
-        Controls.Add(_controlBar);
-        Controls.Add(_headerBar);
+        Controls.Add(_miniBar);
+
+        _hud = new FullscreenHudForm();
+        _hud.PrevClicked += () => ActionRequested?.Invoke("prev", _activePlay?.SessionId ?? "");
+        _hud.NextClicked += () => ActionRequested?.Invoke("next", _activePlay?.SessionId ?? "");
+        _hud.PlayPauseClicked += () => _mpv?.TogglePause();
+        _hud.SeekDeltaRequested += delta => _mpv?.SeekRelative(delta);
+        _hud.SeekAbsoluteRequested += sec => _mpv?.SeekAbsolute(sec);
+        _hud.MuteToggled += () => _mpv?.ToggleMute();
+        _hud.VolumeRequested += SetVolume;
+        _hud.AudioMenuRequested += ShowAudioMenu;
+        _hud.SubtitleMenuRequested += ShowSubtitleMenu;
+        _hud.SpeedMenuRequested += ShowSpeedMenu;
+        _hud.RotateClicked += () => _mpv?.Rotate90();
+        _hud.DetailsToggled += ToggleDetails;
+        _hud.ExitFullscreenClicked += () => SetFullscreen(false);
+        _hud.UserActivity += WakeFullscreenHud;
+
+        _detailsForm = new PlaybackDetailsForm();
 
         _uiTimer = new System.Windows.Forms.Timer { Interval = 250 };
         _uiTimer.Tick += (_, _) => RefreshUiTick();
 
-        _hideControlsTimer = new System.Windows.Forms.Timer { Interval = 2800 };
-        _hideControlsTimer.Tick += (_, _) =>
+        _hideHudTimer = new System.Windows.Forms.Timer { Interval = 2800 };
+        _hideHudTimer.Tick += (_, _) =>
         {
-            _hideControlsTimer.Stop();
-            if (_isFullscreen && Visible && !BoundsContainsControls())
+            _hideHudTimer.Stop();
+            if (_isFullscreen && Visible && !_menuOpen && !(_mpv?.Paused ?? false) && !_hud.Bounds.Contains(Cursor.Position))
             {
-                _headerBar.Visible = false;
-                _controlBar.Visible = false;
+                _hud.Hide();
             }
         };
 
@@ -257,20 +221,14 @@ internal sealed class PlayerForm : Form, IMessageFilter
             _mpv?.TogglePause();
         };
 
-        UpdatePinVisual();
         PositionFloatingWindow(resetCorner: false);
-
         Application.AddMessageFilter(this);
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    protected override void OnHandleCreated(EventArgs e)
     {
-        base.OnPaint(e);
-        if (!_isFullscreen)
-        {
-            using var pen = new Pen(BorderColor, 1);
-            e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
-        }
+        base.OnHandleCreated(e);
+        Win32WindowEffects.SetRoundedCorners(Handle, !_isFullscreen);
     }
 
     protected override void OnSizeChanged(EventArgs e)
@@ -306,7 +264,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             {
                 var lParam = m.LParam.ToInt64();
                 var pt = PointToClient(new Point((short)(lParam & 0xFFFF), (short)((lParam >> 16) & 0xFFFF)));
-                const int grip = 7;
+                const int grip = 6;
                 var left = pt.X <= grip;
                 var right = pt.X >= Width - grip;
                 var top = pt.Y <= grip;
@@ -334,6 +292,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             case Keys.Space:
                 e.Handled = true;
                 _mpv?.TogglePause();
+                if (_isFullscreen) WakeFullscreenHud();
                 break;
             case Keys.Left:
                 e.Handled = true;
@@ -350,6 +309,26 @@ internal sealed class PlayerForm : Form, IMessageFilter
             case Keys.Down:
                 e.Handled = true;
                 if (_mpv != null) SetVolume(_mpv.Volume - 5);
+                break;
+            case Keys.M:
+                e.Handled = true;
+                _mpv?.ToggleMute();
+                break;
+            case Keys.R:
+                e.Handled = true;
+                _mpv?.Rotate90();
+                break;
+            case Keys.I:
+                e.Handled = true;
+                ToggleDetails();
+                break;
+            case Keys.OemOpenBrackets:
+                e.Handled = true;
+                if (_mpv != null) _mpv.SetSpeed(Math.Max(0.5, Math.Round(_mpv.Speed - 0.25, 2)));
+                break;
+            case Keys.OemCloseBrackets:
+                e.Handled = true;
+                if (_mpv != null) _mpv.SetSpeed(Math.Min(2.0, Math.Round(_mpv.Speed + 0.25, 2)));
                 break;
             case Keys.F:
                 e.Handled = true;
@@ -376,18 +355,57 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 return true;
 
             case WmLButtonDblClk:
+                _videoMouseDown = false;
+                _videoDragging = false;
                 _clickToggleTimer.Stop();
                 SetFullscreen(!_isFullscreen);
                 return true;
 
             case WmLButtonDown:
                 Activate();
-                _clickToggleTimer.Stop();
-                _clickToggleTimer.Start();
+                _videoMouseDown = true;
+                _videoDragging = false;
+                _dragStartScreen = Cursor.Position;
+                _dragStartForm = Location;
                 return false;
 
             case WmMouseMove:
-                if (_isFullscreen) ShowFullscreenControls();
+                var cur = Cursor.Position;
+                if (_videoMouseDown && !_isFullscreen)
+                {
+                    var dx = cur.X - _dragStartScreen.X;
+                    var dy = cur.Y - _dragStartScreen.Y;
+                    if (_videoDragging || Math.Abs(dx) > 6 || Math.Abs(dy) > 6)
+                    {
+                        _videoDragging = true;
+                        _clickToggleTimer.Stop();
+                        Location = new Point(_dragStartForm.X + dx, _dragStartForm.Y + dy);
+                        return true;
+                    }
+                }
+                if (_isFullscreen && (Math.Abs(cur.X - _lastMouseScreen.X) > 3 || Math.Abs(cur.Y - _lastMouseScreen.Y) > 3))
+                {
+                    _lastMouseScreen = cur;
+                    WakeFullscreenHud();
+                }
+                return false;
+
+            case WmLButtonUp:
+                if (_videoMouseDown)
+                {
+                    var wasDragging = _videoDragging;
+                    _videoMouseDown = false;
+                    _videoDragging = false;
+                    if (wasDragging)
+                    {
+                        _settings.FloatingX = Left;
+                        _settings.FloatingY = Top;
+                        _settings.Save();
+                        return true;
+                    }
+                    _clickToggleTimer.Stop();
+                    _clickToggleTimer.Start();
+                }
                 return false;
         }
         return false;
@@ -398,15 +416,18 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _activePlay = command;
         _lastError = null;
         _fallbackDuration = command.Duration;
-        _titleLabel.Text = string.IsNullOrWhiteSpace(command.Title) ? "OSM 硬解浮窗" : command.Title;
-        _prevButton.Visible = command.HasPrev;
-        _nextButton.Visible = command.HasNext;
+        var titleText = string.IsNullOrWhiteSpace(command.Title) ? "OSM 硬解浮窗" : command.Title;
+        _miniTitle.Text = titleText;
+        Text = titleText;
+        _miniPrevButton.Visible = command.HasPrev;
+        _miniNextButton.Visible = command.HasNext;
 
         if (!Visible)
         {
             TopMost = _pinnedTopMost;
             PositionFloatingWindow(resetCorner: false);
             Show();
+            Win32WindowEffects.SetRoundedCorners(Handle, !_isFullscreen);
         }
         else if (!_isFullscreen)
         {
@@ -457,9 +478,13 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 StopAndHide(notifyWeb: false);
                 break;
             case "metadata":
-                if (!string.IsNullOrWhiteSpace(command.Title)) _titleLabel.Text = command.Title;
-                _prevButton.Visible = command.HasPrev;
-                _nextButton.Visible = command.HasNext;
+                if (!string.IsNullOrWhiteSpace(command.Title))
+                {
+                    _miniTitle.Text = command.Title;
+                    Text = command.Title;
+                }
+                _miniPrevButton.Visible = command.HasPrev;
+                _miniNextButton.Visible = command.HasNext;
                 break;
         }
     }
@@ -502,9 +527,12 @@ internal sealed class PlayerForm : Form, IMessageFilter
         var dur = (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration;
         _reporter.Stop(pos, dur, completed: false);
         _uiTimer.Stop();
-        _hideControlsTimer.Stop();
+        _hideHudTimer.Stop();
         _clickToggleTimer.Stop();
         _mpv?.Stop();
+        _hud.Hide();
+        _detailsForm.Hide();
+        _showDetails = false;
         if (_isFullscreen) SetFullscreen(false);
         _activePlay = null;
         Hide();
@@ -517,12 +545,82 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _closingApp = true;
         Application.RemoveMessageFilter(this);
         _uiTimer.Stop();
-        _hideControlsTimer.Stop();
+        _hideHudTimer.Stop();
         _clickToggleTimer.Stop();
         _reporter.Stop(_mpv?.CurrentTime ?? 0, (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration, completed: false);
         _reporter.Dispose();
+        _hud.Dispose();
+        _detailsForm.Dispose();
         _mpv?.Dispose();
         _mpv = null;
+    }
+
+    public void SetFullscreen(bool fullscreen)
+    {
+        if (_isFullscreen == fullscreen) return;
+        _isFullscreen = fullscreen;
+
+        if (_isFullscreen)
+        {
+            _savedFloatingBounds = Bounds;
+            var screen = Screen.FromControl(this);
+            _miniBar.Visible = false;
+            TopMost = true;
+            WindowState = FormWindowState.Normal;
+            Win32WindowEffects.ApplyTrueFullscreen(Handle, screen.Bounds);
+            _mpv?.SetCursorAutohide(true);
+            _hud.PositionOnScreen(screen.Bounds);
+            WakeFullscreenHud();
+            if (_showDetails && _mpv != null)
+            {
+                _detailsForm.UpdateDetails(_mpv, screen.Bounds);
+                if (!_detailsForm.Visible) _detailsForm.Show(this);
+            }
+        }
+        else
+        {
+            _hideHudTimer.Stop();
+            _hud.Hide();
+            _mpv?.SetCursorAutohide(false);
+            _miniBar.Visible = true;
+            TopMost = _pinnedTopMost;
+            var target = _savedFloatingBounds.Width >= MinimumSize.Width && _savedFloatingBounds.Height >= MinimumSize.Height
+                ? _savedFloatingBounds
+                : ComputeFloatingBounds(resetCorner: false);
+            Win32WindowEffects.ApplyFloatingBounds(Handle, target, _pinnedTopMost, activate: true);
+            if (_showDetails && _mpv != null)
+                _detailsForm.UpdateDetails(_mpv, Bounds);
+        }
+        RefreshUiTick();
+    }
+
+    private void WakeFullscreenHud()
+    {
+        if (!_isFullscreen || !Visible) return;
+        var screen = Screen.FromControl(this);
+        _hud.PositionOnScreen(screen.Bounds);
+        if (!_hud.Visible)
+        {
+            _hud.TopMost = true;
+            _hud.Show(this);
+        }
+        _hideHudTimer.Stop();
+        if (!(_mpv?.Paused ?? false) && !_menuOpen)
+            _hideHudTimer.Start();
+    }
+
+    private void ToggleDetails()
+    {
+        _showDetails = !_showDetails;
+        if (!_showDetails || _mpv == null)
+        {
+            _detailsForm.Hide();
+            return;
+        }
+        var anchor = _isFullscreen ? Screen.FromControl(this).Bounds : Bounds;
+        _detailsForm.UpdateDetails(_mpv, anchor);
+        _detailsForm.TopMost = true;
+        if (!_detailsForm.Visible) _detailsForm.Show(this);
     }
 
     private void EnsureMpv()
@@ -533,7 +631,6 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _mpv.FileLoaded += () => SafeBeginInvoke(OnFileLoaded);
         _mpv.PlaybackEnded += () => SafeBeginInvoke(OnPlaybackEnded);
         _mpv.PlaybackError += err => SafeBeginInvoke(() => OnPlaybackError(err));
-        _mpv.StateChanged += () => SafeBeginInvoke(UpdateCodecBadge);
     }
 
     private void OnFileLoaded()
@@ -562,8 +659,6 @@ internal sealed class PlayerForm : Form, IMessageFilter
             else if (_activePlay.SubtitleOrdinal == -1)
                 _mpv.SetSubtitleTrack("no");
         }
-
-        UpdateCodecBadge();
     }
 
     private void OnPlaybackEnded()
@@ -585,29 +680,49 @@ internal sealed class PlayerForm : Form, IMessageFilter
         if (_mpv == null || !Visible) return;
         var dur = _mpv.Duration > 0 ? _mpv.Duration : _fallbackDuration;
         var pos = Math.Max(0, _mpv.CurrentTime);
-        _scrubber.SetProgress(pos, dur);
-        _timeLabel.Text = $"{FormatTime(pos)} / {FormatTime(dur)}";
-        _playButton.Text = _mpv.Paused ? "▶" : "⏸";
-        _speedButton.Text = $"{_mpv.Speed:0.##}×";
+
+        _miniScrubber.SetProgress(pos, dur);
+        _miniPlayButton.Text = _mpv.Paused ? "▶" : "⏸";
+        _miniMuteButton.Text = _mpv.Muted || _mpv.Volume <= 0 ? "🔇" : "🔊";
 
         if (_lastError == null)
             ShowOverlay(_mpv.Buffering ? "正在缓冲…" : null);
 
+        if (_isFullscreen)
+        {
+            _hud.UpdateState(
+                _miniTitle.Text,
+                FormatCodecBadge(),
+                pos,
+                dur,
+                _mpv.Paused,
+                _mpv.Muted,
+                _mpv.Volume,
+                _mpv.Speed,
+                _mpv.Rotation,
+                _miniPrevButton.Visible,
+                _miniNextButton.Visible);
+        }
+
+        if (_showDetails && _detailsForm.Visible)
+        {
+            _detailsForm.UpdateDetails(_mpv, _isFullscreen ? Screen.FromControl(this).Bounds : Bounds);
+        }
+
         _reporter.OnTick(pos, dur, _mpv.Paused);
-        UpdateCodecBadge();
     }
 
-    private void UpdateCodecBadge()
+    private string FormatCodecBadge()
     {
-        if (_mpv == null) return;
+        if (_mpv == null) return "libmpv";
         var parts = new List<string>();
         if (!string.IsNullOrWhiteSpace(_mpv.VideoCodec))
             parts.Add(ShortCodec(_mpv.VideoCodec));
         if (!string.IsNullOrWhiteSpace(_mpv.HwdecCurrent) && _mpv.HwdecCurrent != "no")
             parts.Add(_mpv.HwdecCurrent.ToUpperInvariant());
         if (!string.IsNullOrWhiteSpace(_mpv.AudioCodec))
-            parts.Add(ShortCodec(_mpv.AudioCodec));
-        _codecBadge.Text = parts.Count > 0 ? string.Join(" · ", parts) : "libmpv";
+            parts.Add($"{ShortCodec(_mpv.AudioCodec)}{(_mpv.AudioChannels > 0 ? $" {_mpv.AudioChannels}ch" : "")}");
+        return parts.Count > 0 ? string.Join(" · ", parts) : "libmpv";
     }
 
     private static string ShortCodec(string raw)
@@ -640,136 +755,151 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _settings.PinnedTopMost = _pinnedTopMost;
         _settings.Save();
         if (!_isFullscreen) TopMost = _pinnedTopMost;
-        UpdatePinVisual();
         _mpv?.ShowOsd(_pinnedTopMost ? "已开启窗口置顶" : "已取消窗口置顶");
     }
 
-    private void UpdatePinVisual()
+    private Rectangle ComputeFloatingBounds(bool resetCorner)
     {
-        _pinButton.ForeColor = _pinnedTopMost ? AccentColor : TextMuted;
-        _pinButton.Text = _pinnedTopMost ? "顶✓" : "顶";
-    }
-
-    public void SetFullscreen(bool fullscreen)
-    {
-        if (_isFullscreen == fullscreen) return;
-        _isFullscreen = fullscreen;
-        if (_isFullscreen)
-        {
-            Padding = Padding.Empty;
-            var screen = Screen.FromControl(this);
-            TopMost = true;
-            Bounds = screen.Bounds;
-            _fullscreenButton.Text = "❐";
-            ShowFullscreenControls();
-        }
-        else
-        {
-            _hideControlsTimer.Stop();
-            Padding = new Padding(1);
-            _headerBar.Visible = true;
-            _controlBar.Visible = true;
-            TopMost = _pinnedTopMost;
-            Size = new Size(Math.Clamp(_settings.FloatingWidth, 340, 1280), Math.Clamp(_settings.FloatingHeight, 232, 800));
-            _fullscreenButton.Text = "⛶";
-            PositionFloatingWindow(resetCorner: false);
-        }
-    }
-
-    private void ShowFullscreenControls()
-    {
-        _headerBar.Visible = true;
-        _controlBar.Visible = true;
-        _hideControlsTimer.Stop();
-        _hideControlsTimer.Start();
-    }
-
-    private bool BoundsContainsControls()
-    {
-        var cursor = PointToClient(Cursor.Position);
-        return _headerBar.Bounds.Contains(cursor) || _controlBar.Bounds.Contains(cursor);
-    }
-
-    private void PositionFloatingWindow(bool resetCorner)
-    {
-        if (_isFullscreen) return;
+        var w = Math.Clamp(_settings.FloatingWidth, MinimumSize.Width, 1280);
+        var h = Math.Clamp(_settings.FloatingHeight, MinimumSize.Height, 800);
         var area = (Screen.PrimaryScreen ?? Screen.AllScreens[0]).WorkingArea;
         if (!resetCorner && _settings.FloatingX >= 0 && _settings.FloatingY >= 0)
         {
             var pt = new Point(_settings.FloatingX, _settings.FloatingY);
             var scr = Screen.FromPoint(pt).WorkingArea;
-            Location = new Point(
-                Math.Clamp(pt.X, scr.Left, Math.Max(scr.Left, scr.Right - Width)),
-                Math.Clamp(pt.Y, scr.Top, Math.Max(scr.Top, scr.Bottom - Height)));
-            return;
+            return new Rectangle(
+                Math.Clamp(pt.X, scr.Left, Math.Max(scr.Left, scr.Right - w)),
+                Math.Clamp(pt.Y, scr.Top, Math.Max(scr.Top, scr.Bottom - h)),
+                w, h);
         }
-        Location = new Point(
-            Math.Max(area.Left, area.Right - Width - 18),
-            Math.Max(area.Top, area.Bottom - Height - 18));
+        return new Rectangle(
+            Math.Max(area.Left, area.Right - w - 18),
+            Math.Max(area.Top, area.Bottom - h - 18),
+            w, h);
     }
 
-    private void WireDrag(Control target)
+    private void PositionFloatingWindow(bool resetCorner)
+    {
+        if (_isFullscreen) return;
+        Bounds = ComputeFloatingBounds(resetCorner);
+    }
+
+    private void WireMiniDrag(Control target)
     {
         target.MouseDown += (_, e) =>
         {
             if (e.Button != MouseButtons.Left || _isFullscreen) return;
-            _dragging = true;
+            _draggingTitle = true;
             _dragStartScreen = Cursor.Position;
             _dragStartForm = Location;
         };
         target.MouseMove += (_, _) =>
         {
-            if (!_dragging || _isFullscreen) return;
+            if (!_draggingTitle || _isFullscreen) return;
             var cur = Cursor.Position;
             Location = new Point(_dragStartForm.X + (cur.X - _dragStartScreen.X), _dragStartForm.Y + (cur.Y - _dragStartScreen.Y));
         };
         target.MouseUp += (_, _) =>
         {
-            if (!_dragging) return;
-            _dragging = false;
+            if (!_draggingTitle) return;
+            _draggingTitle = false;
             _settings.FloatingX = Left;
             _settings.FloatingY = Top;
             _settings.Save();
         };
-        target.DoubleClick += (_, _) =>
-        {
-            if (_isFullscreen) SetFullscreen(false);
-            else SnapToBottomRight();
-        };
+        target.DoubleClick += (_, _) => SnapToBottomRight();
     }
 
-    private void ShowAudioMenu()
+    private void ShowUnifiedMoreMenu(Control anchor)
     {
         if (_mpv == null) return;
         _mpv.RefreshTracks();
-        var menu = CreateDarkMenu();
+        var menu = PlayerTheme.CreateDarkMenu();
+
+        var badgeItem = new ToolStripMenuItem(FormatCodecBadge()) { Enabled = false };
+        menu.Items.Add(badgeItem);
+        menu.Items.Add(new ToolStripSeparator());
+
+        var audioSub = new ToolStripMenuItem("音轨");
+        PopulateAudioItems(audioSub.DropDownItems);
+        menu.Items.Add(audioSub);
+
+        var subSub = new ToolStripMenuItem("字幕");
+        PopulateSubtitleItems(subSub.DropDownItems);
+        menu.Items.Add(subSub);
+
+        var speedSub = new ToolStripMenuItem($"倍速 ({_mpv.Speed:0.##}×)");
+        PopulateSpeedItems(speedSub.DropDownItems);
+        menu.Items.Add(speedSub);
+
+        menu.Items.Add(new ToolStripSeparator());
+
+        var detailsItem = new ToolStripMenuItem("播放详情") { Checked = _showDetails };
+        detailsItem.Click += (_, _) => ToggleDetails();
+        menu.Items.Add(detailsItem);
+
+        var pinItem = new ToolStripMenuItem("窗口置顶") { Checked = _pinnedTopMost };
+        pinItem.Click += (_, _) => TogglePin();
+        menu.Items.Add(pinItem);
+
+        var snapItem = new ToolStripMenuItem("复位到右下角");
+        snapItem.Click += (_, _) => SnapToBottomRight();
+        menu.Items.Add(snapItem);
+
+        ShowPopupAbove(menu, anchor);
+    }
+
+    private void ShowAudioMenu(Control anchor)
+    {
+        if (_mpv == null) return;
+        _mpv.RefreshTracks();
+        var menu = PlayerTheme.CreateDarkMenu();
+        PopulateAudioItems(menu.Items);
+        ShowPopupAbove(menu, anchor);
+    }
+
+    private void ShowSubtitleMenu(Control anchor)
+    {
+        if (_mpv == null) return;
+        _mpv.RefreshTracks();
+        var menu = PlayerTheme.CreateDarkMenu();
+        PopulateSubtitleItems(menu.Items);
+        ShowPopupAbove(menu, anchor);
+    }
+
+    private void ShowSpeedMenu(Control anchor)
+    {
+        if (_mpv == null) return;
+        var menu = PlayerTheme.CreateDarkMenu();
+        PopulateSpeedItems(menu.Items);
+        ShowPopupAbove(menu, anchor);
+    }
+
+    private void PopulateAudioItems(ToolStripItemCollection items)
+    {
+        if (_mpv == null) return;
         var tracks = _mpv.Tracks.Where(t => t.Type == "audio").ToList();
         if (tracks.Count == 0)
         {
-            menu.Items.Add(new ToolStripMenuItem("暂无可用音轨") { Enabled = false });
+            items.Add(new ToolStripMenuItem("暂无可用音轨") { Enabled = false });
+            return;
         }
-        else
+        foreach (var track in tracks)
         {
-            foreach (var track in tracks)
+            var item = new ToolStripMenuItem(track.DisplayLabel()) { Checked = track.Selected };
+            var id = track.Id.ToString();
+            item.Click += (_, _) =>
             {
-                var item = new ToolStripMenuItem(track.DisplayLabel()) { Checked = track.Selected };
-                var id = track.Id.ToString();
-                item.Click += (_, _) =>
-                {
-                    _mpv.SetAudioTrack(id);
-                    _mpv.ShowOsd($"音轨：{track.DisplayLabel()}");
-                };
-                menu.Items.Add(item);
-            }
+                _mpv.SetAudioTrack(id);
+                _mpv.ShowOsd($"音轨：{track.DisplayLabel()}");
+            };
+            items.Add(item);
         }
-        menu.Show(_audioButton, new Point(0, -menu.GetPreferredSize(Size.Empty).Height));
     }
 
-    private void ShowSubtitleMenu()
+    private void PopulateSubtitleItems(ToolStripItemCollection items)
     {
         if (_mpv == null) return;
-        _mpv.RefreshTracks();
-        var menu = CreateDarkMenu();
         var tracks = _mpv.Tracks.Where(t => t.Type == "sub").ToList();
         var offItem = new ToolStripMenuItem("关闭字幕") { Checked = !tracks.Any(t => t.Selected) };
         offItem.Click += (_, _) =>
@@ -777,7 +907,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             _mpv.SetSubtitleTrack("no");
             _mpv.ShowOsd("字幕：关闭");
         };
-        menu.Items.Add(offItem);
+        items.Add(offItem);
 
         foreach (var track in tracks)
         {
@@ -788,73 +918,59 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 _mpv.SetSubtitleTrack(id);
                 _mpv.ShowOsd($"字幕：{track.DisplayLabel()}");
             };
-            menu.Items.Add(item);
+            items.Add(item);
         }
-        menu.Show(_subtitleButton, new Point(0, -menu.GetPreferredSize(Size.Empty).Height));
+
+        items.Add(new ToolStripSeparator());
+
+        var delayLabel = _mpv.SubtitleDelay == 0 ? "0s" : $"{(_mpv.SubtitleDelay > 0 ? "+" : "")}{_mpv.SubtitleDelay:0.0}s";
+        var offsetMenu = new ToolStripMenuItem($"字幕偏移 ({delayLabel})");
+        foreach (var (label, delta) in new[] { ("提前 0.5 秒", -0.5), ("提前 0.1 秒", -0.1), ("延后 0.1 秒", 0.1), ("延后 0.5 秒", 0.5) })
+        {
+            var step = new ToolStripMenuItem(label);
+            step.Click += (_, _) => _mpv.AdjustSubtitleDelay(delta);
+            offsetMenu.DropDownItems.Add(step);
+        }
+        var resetDelay = new ToolStripMenuItem("偏移归零");
+        resetDelay.Click += (_, _) => _mpv.SetSubtitleDelay(0);
+        offsetMenu.DropDownItems.Add(new ToolStripSeparator());
+        offsetMenu.DropDownItems.Add(resetDelay);
+        items.Add(offsetMenu);
+
+        var sizeMenu = new ToolStripMenuItem($"字幕大小 ({Math.Round(_mpv.SubtitleScale * 100)}%)");
+        foreach (var scale in new[] { 0.7, 0.85, 1.0, 1.2, 1.4, 1.7 })
+        {
+            var sizeItem = new ToolStripMenuItem($"{Math.Round(scale * 100)}%") { Checked = Math.Abs(_mpv.SubtitleScale - scale) < 0.05 };
+            sizeItem.Click += (_, _) => _mpv.SetSubtitleScale(scale);
+            sizeMenu.DropDownItems.Add(sizeItem);
+        }
+        items.Add(sizeMenu);
     }
 
-    private void ShowSpeedMenu()
+    private void PopulateSpeedItems(ToolStripItemCollection items)
     {
         if (_mpv == null) return;
-        var menu = CreateDarkMenu();
         foreach (var speed in new[] { 0.5, 0.75, 1.0, 1.25, 1.5, 2.0 })
         {
             var item = new ToolStripMenuItem($"{speed:0.##}×") { Checked = Math.Abs(_mpv.Speed - speed) < 0.01 };
             item.Click += (_, _) => _mpv.SetSpeed(speed);
-            menu.Items.Add(item);
+            items.Add(item);
         }
-        menu.Show(_speedButton, new Point(0, -menu.GetPreferredSize(Size.Empty).Height));
     }
 
-    private static ContextMenuStrip CreateDarkMenu() => new()
+    private void ShowPopupAbove(ContextMenuStrip menu, Control anchor)
     {
-        BackColor = SurfaceColor,
-        ForeColor = TextPrimary,
-        ShowImageMargin = true
-    };
-
-    private static Button MakeIconButton(string text, string tooltip, int width)
-    {
-        var button = new Button
+        _menuOpen = true;
+        _hud.MenuOpen = true;
+        _hideHudTimer.Stop();
+        menu.Closed += (_, _) =>
         {
-            Text = text,
-            Width = width,
-            Height = 26,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Color.Transparent,
-            ForeColor = TextPrimary,
-            Font = new Font("Segoe UI Symbol", 9.5f),
-            Margin = new Padding(1, 0, 1, 0),
-            Padding = Padding.Empty,
-            TabStop = false,
-            Cursor = Cursors.Hand
+            _menuOpen = false;
+            _hud.MenuOpen = false;
+            if (_isFullscreen) WakeFullscreenHud();
         };
-        button.FlatAppearance.BorderSize = 0;
-        button.FlatAppearance.MouseOverBackColor = Color.FromArgb(46, 54, 51);
-        new ToolTip().SetToolTip(button, tooltip);
-        return button;
-    }
-
-    private static Button MakeTextButton(string text, string tooltip)
-    {
-        var button = new Button
-        {
-            Text = text,
-            AutoSize = true,
-            Height = 26,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Color.Transparent,
-            ForeColor = TextMuted,
-            Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-            Margin = new Padding(2, 0, 2, 0),
-            Padding = new Padding(4, 0, 4, 0),
-            TabStop = false,
-            Cursor = Cursors.Hand
-        };
-        button.FlatAppearance.BorderSize = 0;
-        button.FlatAppearance.MouseOverBackColor = Color.FromArgb(46, 54, 51);
-        new ToolTip().SetToolTip(button, tooltip);
-        return button;
+        var pref = menu.GetPreferredSize(Size.Empty);
+        menu.Show(anchor, new Point(Math.Min(0, anchor.Width - pref.Width), -pref.Height - 4));
     }
 
     private void ShowOverlay(string? message)
@@ -883,85 +999,6 @@ internal sealed class PlayerForm : Form, IMessageFilter
         try { BeginInvoke(action); } catch { }
     }
 
-    private static string FormatTime(double seconds)
-    {
-        if (double.IsNaN(seconds) || double.IsInfinity(seconds) || seconds <= 0) return "00:00";
-        var ts = TimeSpan.FromSeconds(seconds);
-        return ts.TotalHours >= 1 ? ts.ToString(@"h\:mm\:ss") : ts.ToString(@"mm\:ss");
-    }
-
     [DllImport("user32.dll")]
     private static extern bool IsChild(nint hWndParent, nint hWnd);
-
-    private sealed class ProgressBarControl : Control
-    {
-        private double _position;
-        private double _duration;
-        private bool _dragging;
-
-        public event Action<double>? SeekRequested;
-
-        public ProgressBarControl()
-        {
-            DoubleBuffered = true;
-            Cursor = Cursors.Hand;
-            BackColor = SurfaceColor;
-        }
-
-        public void SetProgress(double position, double duration)
-        {
-            if (_dragging) return;
-            _position = position;
-            _duration = duration;
-            Invalidate();
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left || _duration <= 0) return;
-            _dragging = true;
-            UpdateFromX(e.X, commit: false);
-        }
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-            if (_dragging) UpdateFromX(e.X, commit: false);
-        }
-
-        protected override void OnMouseUp(MouseEventArgs e)
-        {
-            base.OnMouseUp(e);
-            if (!_dragging) return;
-            _dragging = false;
-            UpdateFromX(e.X, commit: true);
-        }
-
-        private void UpdateFromX(int x, bool commit)
-        {
-            if (_duration <= 0 || Width <= 0) return;
-            var ratio = Math.Clamp((double)x / Width, 0, 1);
-            _position = ratio * _duration;
-            Invalidate();
-            if (commit) SeekRequested?.Invoke(_position);
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            var trackY = Height / 2 - 2;
-            using var bg = new SolidBrush(Color.FromArgb(65, 255, 255, 255));
-            e.Graphics.FillRectangle(bg, 0, trackY, Width, 4);
-
-            if (_duration <= 0) return;
-            var ratio = Math.Clamp(_position / _duration, 0, 1);
-            var fillWidth = (int)Math.Round(Width * ratio);
-            using var fg = new SolidBrush(AccentColor);
-            e.Graphics.FillRectangle(fg, 0, trackY, fillWidth, 4);
-            var thumbX = Math.Clamp(fillWidth - 5, 0, Math.Max(0, Width - 10));
-            e.Graphics.FillEllipse(fg, thumbX, trackY - 3, 10, 10);
-        }
-    }
 }

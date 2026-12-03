@@ -209,7 +209,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         double maxTime = 0;
         string hwdec = "", videoCodec = "", audioCodec = "";
         int videoW = 0, videoH = 0, audioCh = 0;
-        bool visible = false, topMost = false, fullscreenWorked = false, returnedMini = false;
+        bool visible = false, topMost = false, framelessMini = false, trueFullscreenVideo100Pct = false, returnedMini = false;
 
         var deadline = DateTime.UtcNow.AddSeconds(8);
         while (DateTime.UtcNow < deadline)
@@ -234,12 +234,19 @@ internal sealed class TrayApplicationContext : ApplicationContext
             {
                 visible = _player.Visible;
                 topMost = _player.TopMost;
+                framelessMini = _player.VideoHostBounds.Top == 0 && _player.VideoHostBounds.Left == 0 && _player.VideoHostBounds.Width == _player.ClientSize.Width;
+
+                var scr = Screen.FromControl(_player).Bounds;
                 _player.SetFullscreen(true);
-                await Task.Delay(250);
-                fullscreenWorked = _player.IsFullscreen;
+                await Task.Delay(300);
+                trueFullscreenVideo100Pct = _player.IsFullscreen
+                    && _player.Bounds == scr
+                    && _player.VideoHostBounds.Width == scr.Width
+                    && _player.VideoHostBounds.Height == scr.Height;
+
                 _player.SetFullscreen(false);
                 await Task.Delay(250);
-                returnedMini = !_player.IsFullscreen && _player.Visible;
+                returnedMini = !_player.IsFullscreen && _player.Visible && _player.VideoHostBounds.Top == 0;
                 break;
             }
         }
@@ -250,7 +257,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         var report = new
         {
-            ok = pnaAllowed && healthOk && playOk && stopOk && maxTime >= 0.6 && videoW > 0 && audioCh > 0 && visible && topMost && fullscreenWorked && returnedMini,
+            ok = pnaAllowed && healthOk && playOk && stopOk && maxTime >= 0.6 && videoW > 0 && audioCh > 0 && visible && topMost && framelessMini && trueFullscreenVideo100Pct && returnedMini,
             elapsedMs = (int)(DateTime.UtcNow - started).TotalMilliseconds,
             pnaAllowed,
             healthOk,
@@ -265,7 +272,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
             audioChannels = audioCh,
             visible,
             topMost,
-            fullscreenWorked,
+            framelessMini,
+            trueFullscreenVideo100Pct,
             returnedMini
         };
 

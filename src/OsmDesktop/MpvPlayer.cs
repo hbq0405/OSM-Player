@@ -16,13 +16,20 @@ internal sealed class MpvPlayer : IDisposable
     public bool Paused { get; private set; }
     public bool Buffering { get; private set; }
     public double Volume { get; private set; } = 100;
+    public bool Muted { get; private set; }
     public double Speed { get; private set; } = 1.0;
+    public int Rotation { get; private set; }
+    public double SubtitleDelay { get; private set; }
+    public double SubtitleScale { get; private set; } = 1.0;
     public string HwdecCurrent { get; private set; } = "";
     public string VideoCodec { get; private set; } = "";
     public string AudioCodec { get; private set; } = "";
     public int VideoWidth { get; private set; }
     public int VideoHeight { get; private set; }
+    public double VideoFps { get; private set; }
+    public long DroppedFrames { get; private set; }
     public int AudioChannels { get; private set; }
+    public int AudioSampleRate { get; private set; }
     public string ActiveAid { get; private set; } = "auto";
     public string ActiveSid { get; private set; } = "auto";
     public IReadOnlyList<MpvTrackInfo> Tracks { get; private set; } = Array.Empty<MpvTrackInfo>();
@@ -101,7 +108,11 @@ internal sealed class MpvPlayer : IDisposable
         Observe("paused-for-cache", MpvInterop.MpvFormatFlag);
         Observe("eof-reached", MpvInterop.MpvFormatFlag);
         Observe("volume", MpvInterop.MpvFormatDouble);
+        Observe("mute", MpvInterop.MpvFormatFlag);
         Observe("speed", MpvInterop.MpvFormatDouble);
+        Observe("video-rotate", MpvInterop.MpvFormatInt64);
+        Observe("sub-delay", MpvInterop.MpvFormatDouble);
+        Observe("sub-scale", MpvInterop.MpvFormatDouble);
         Observe("aid", MpvInterop.MpvFormatString);
         Observe("sid", MpvInterop.MpvFormatString);
         Observe("hwdec-current", MpvInterop.MpvFormatString);
@@ -109,7 +120,10 @@ internal sealed class MpvPlayer : IDisposable
         Observe("audio-codec-name", MpvInterop.MpvFormatString);
         Observe("video-params/w", MpvInterop.MpvFormatInt64);
         Observe("video-params/h", MpvInterop.MpvFormatInt64);
+        Observe("estimated-vf-fps", MpvInterop.MpvFormatDouble);
+        Observe("frame-drop-count", MpvInterop.MpvFormatInt64);
         Observe("audio-params/channel-count", MpvInterop.MpvFormatInt64);
+        Observe("audio-params/samplerate", MpvInterop.MpvFormatInt64);
         Observe("track-list/count", MpvInterop.MpvFormatInt64);
 
         _eventThread = new Thread(EventLoop)
@@ -229,9 +243,64 @@ internal sealed class MpvPlayer : IDisposable
         {
             if (_handle == 0 || _disposing) return;
             SetPropertyDoubleLocked("volume", clamped);
+            if (clamped > 0 && Muted) SetPropertyFlagLocked("mute", false);
         }
         Volume = clamped;
         ShowOsd($"音量 {clamped:0}%");
+    }
+
+    public void ToggleMute()
+    {
+        var next = !Muted;
+        lock (_lock)
+        {
+            if (_handle == 0 || _disposing) return;
+            SetPropertyFlagLocked("mute", next);
+        }
+        Muted = next;
+        ShowOsd(next ? "已静音" : $"音量 {Volume:0}%");
+    }
+
+    public void Rotate90()
+    {
+        var next = (Rotation + 90) % 360;
+        lock (_lock)
+        {
+            if (_handle == 0 || _disposing) return;
+            SetPropertyStringLocked("video-rotate", next.ToString(CultureInfo.InvariantCulture));
+        }
+        Rotation = next;
+        ShowOsd($"画面旋转 {next}°");
+    }
+
+    public void AdjustSubtitleDelay(double deltaSeconds)
+    {
+        SetSubtitleDelay(Math.Round(SubtitleDelay + deltaSeconds, 2));
+    }
+
+    public void SetSubtitleDelay(double seconds)
+    {
+        var clamped = Math.Clamp(Math.Round(seconds, 2), -600, 600);
+        lock (_lock)
+        {
+            if (_handle == 0 || _disposing) return;
+            SetPropertyDoubleLocked("sub-delay", clamped);
+        }
+        SubtitleDelay = clamped;
+        var sign = clamped > 0 ? "+" : "";
+        ShowOsd(clamped == 0 ? "字幕偏移已归零" : $"字幕偏移 {sign}{clamped:0.0} 秒");
+    }
+
+    public void SetSubtitleScale(double scale)
+    {
+        var clamped = Math.Clamp(Math.Round(scale, 2), 0.5, 2.0);
+        lock (_lock)
+        {
+            if (_handle == 0 || _disposing) return;
+            SetPropertyDoubleLocked("sub-scale", clamped);
+        }
+        SubtitleScale = clamped;
+        ShowOsd($"字幕大小 {Math.Round(clamped * 100)}%");
     }
 
     public void SetSpeed(double speed)
@@ -287,6 +356,15 @@ internal sealed class MpvPlayer : IDisposable
         {
             if (_handle == 0 || _disposing) return;
             CommandAsyncLocked("show-text", text, durationMs.ToString(CultureInfo.InvariantCulture));
+        }
+    }
+
+    public void SetCursorAutohide(bool enabled)
+    {
+        lock (_lock)
+        {
+            if (_handle == 0 || _disposing) return;
+            SetPropertyStringLocked("cursor-autohide", enabled ? "2500" : "no");
         }
     }
 
@@ -447,8 +525,20 @@ internal sealed class MpvPlayer : IDisposable
             case "volume" when prop.Format == MpvInterop.MpvFormatDouble && prop.Data != 0:
                 Volume = Marshal.PtrToStructure<double>(prop.Data);
                 break;
+            case "mute" when prop.Format == MpvInterop.MpvFormatFlag && prop.Data != 0:
+                Muted = Marshal.ReadInt32(prop.Data) != 0;
+                break;
             case "speed" when prop.Format == MpvInterop.MpvFormatDouble && prop.Data != 0:
                 Speed = Marshal.PtrToStructure<double>(prop.Data);
+                break;
+            case "video-rotate" when prop.Format == MpvInterop.MpvFormatInt64 && prop.Data != 0:
+                Rotation = ((int)Marshal.ReadInt64(prop.Data) % 360 + 360) % 360;
+                break;
+            case "sub-delay" when prop.Format == MpvInterop.MpvFormatDouble && prop.Data != 0:
+                SubtitleDelay = Marshal.PtrToStructure<double>(prop.Data);
+                break;
+            case "sub-scale" when prop.Format == MpvInterop.MpvFormatDouble && prop.Data != 0:
+                SubtitleScale = Marshal.PtrToStructure<double>(prop.Data);
                 break;
             case "aid" when prop.Format == MpvInterop.MpvFormatString && prop.Data != 0:
                 ActiveAid = MpvInterop.PtrToUtf8(Marshal.ReadIntPtr(prop.Data));
@@ -473,8 +563,17 @@ internal sealed class MpvPlayer : IDisposable
             case "video-params/h" when prop.Format == MpvInterop.MpvFormatInt64 && prop.Data != 0:
                 VideoHeight = (int)Marshal.ReadInt64(prop.Data);
                 break;
+            case "estimated-vf-fps" when prop.Format == MpvInterop.MpvFormatDouble && prop.Data != 0:
+                VideoFps = Marshal.PtrToStructure<double>(prop.Data);
+                break;
+            case "frame-drop-count" when prop.Format == MpvInterop.MpvFormatInt64 && prop.Data != 0:
+                DroppedFrames = Marshal.ReadInt64(prop.Data);
+                break;
             case "audio-params/channel-count" when prop.Format == MpvInterop.MpvFormatInt64 && prop.Data != 0:
                 AudioChannels = (int)Marshal.ReadInt64(prop.Data);
+                break;
+            case "audio-params/samplerate" when prop.Format == MpvInterop.MpvFormatInt64 && prop.Data != 0:
+                AudioSampleRate = (int)Marshal.ReadInt64(prop.Data);
                 break;
             case "track-list/count":
                 RefreshTracks();
