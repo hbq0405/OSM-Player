@@ -245,15 +245,15 @@ internal sealed class UdfFilesystem
     public (long FileSize, List<BluraySpan> Spans) GetPhysicalSpans(UdfEntry entry, CancellationToken ct = default)
     {
         var info = GetFileInfo(entry, ct);
+        if (info.AllocType == 3)
+            return (info.Size, new List<BluraySpan>());
         var extents = ReadAllExtents(info, entry.Partition, (part, lbn, len) => ReadPartitionData(part, lbn, len, ct));
         var spans = new List<BluraySpan>(extents.Count);
         long left = info.Size;
         foreach (var ext in extents)
         {
             if (left <= 0) break;
-            if (ext.Embedded)
-                throw new IOException($"文件 {entry.Name} 为内联数据，不支持流式物理映射");
-            if (ext.Size <= 0 || ext.ExtentType != 0) continue;
+            if (ext.Embedded || ext.Size <= 0 || ext.ExtentType != 0) continue;
             var part = ext.Partition < 0 ? entry.Partition : ext.Partition;
             if (part != 0) continue;
             var take = Math.Min(left, ext.Size);

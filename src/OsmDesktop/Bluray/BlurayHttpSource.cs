@@ -22,7 +22,7 @@ internal interface IBlurayBlockSource : IDisposable
 internal sealed class BlurayBlockSource : IBlurayBlockSource
 {
     private const int MetaBlockSize = 256 * 1024;
-    private const int MaxCachedBlocks = 64; // 16 MiB LRU cache for UDF / MPLS / CLPI metadata
+    private const int MaxCachedBlocks = 128; // 32 MiB LRU cache for UDF / MPLS / CLPI metadata
     private const string DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
     private static readonly Regex ContentRangeRegex = new(@"bytes\s+(\d+)-(\d+)/(\d+|\*)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 

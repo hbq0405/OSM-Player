@@ -974,7 +974,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
         {
             try
             {
+                WriteBlurayDiag($"[OPEN] title={command.Title} preferredPlaylist={preferredPlaylist} container={command.Container}");
                 var disc = BlurayDisc.Open(url, headers, ua, _settings.AllowInsecureTls, preferredPlaylist, cts.Token);
+                var main = disc.MainPlaylist;
+                WriteBlurayDiag($"[READY] discTitle='{disc.DiscTitle}' bdmv='{disc.BdmvPath}' playlists={disc.AllPlaylists.Count} menu={disc.MenuPlaylists.Count} main={main.FileName} items={main.Items.Count} dur={main.DurationSeconds:0.1}s chapters={main.Chapters.Count} uniqueBytes={main.UniqueSizeBytes}");
                 SafeBeginInvoke(() =>
                 {
                     if (Volatile.Read(ref _blurayGeneration) != gen || _closingApp || _activePlay != command)
@@ -1002,6 +1005,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             }
             catch (Exception ex)
             {
+                WriteBlurayDiag($"[ERROR] {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
                 SafeBeginInvoke(() =>
                 {
                     if (Volatile.Read(ref _blurayGeneration) != gen || _closingApp) return;
@@ -1010,6 +1014,21 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 });
             }
         });
+    }
+
+    private static void WriteBlurayDiag(string line)
+    {
+        try
+        {
+            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OSM-Player");
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, "last-bluray.log");
+            var prefix = line.StartsWith("[OPEN]", StringComparison.Ordinal);
+            var text = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {line}{Environment.NewLine}";
+            if (prefix) File.WriteAllText(path, text);
+            else File.AppendAllText(path, text);
+        }
+        catch { }
     }
 
     private void SwitchBlurayPlaylist(BlurayPlaylist playlist)
@@ -1145,6 +1164,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     private void OnPlaybackError(string message)
     {
+        if (_blurayDisc != null || _blurayLoading)
+            WriteBlurayDiag($"[PLAYBACK-ERROR] {message}");
         _lastError = message;
         _bufferingOverlay.HideLoading();
         ShowOverlay(message);

@@ -89,28 +89,51 @@ internal sealed class MpvBlurayStreamRegistry : IDisposable
         try
         {
             var uri = MpvInterop.PtrToUtf8(uriPtr);
-            // Expected format: osmbd://{discId}/item/{playlistId}/{itemIndex}
+            // Supported formats:
+            //   osmbd://{discId}/pl/{playlistId}          (unified playlist stream: single-clip & multi-clip)
+            //   osmbd://{discId}/item/{playlistId}/{idx}  (single PlayItem slice)
             const string prefix = "osmbd://";
             if (!uri.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 return MpvInterop.MpvErrorLoadingFailed;
 
             var parts = uri[prefix.Length..].Split('/', StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length < 4 || !parts[1].Equals("item", StringComparison.OrdinalIgnoreCase))
+            if (parts.Length < 3)
                 return MpvInterop.MpvErrorLoadingFailed;
 
             var discId = parts[0];
-            if (!int.TryParse(parts[2], out var playlistId) || !int.TryParse(parts[3], out var itemIndex))
+            var mode = parts[1];
+            if (!int.TryParse(parts[2], out var playlistId))
                 return MpvInterop.MpvErrorLoadingFailed;
 
             if (!Discs.TryGetValue(discId, out var disc))
                 return MpvInterop.MpvErrorLoadingFailed;
 
             var playlist = disc.FindPlaylist(playlistId);
-            if (playlist == null || itemIndex < 0 || itemIndex >= playlist.Items.Count)
+            if (playlist == null || playlist.Items.Count == 0)
                 return MpvInterop.MpvErrorLoadingFailed;
 
-            var slices = disc.ResolvePlaylistSlices(playlist);
-            var stream = disc.OpenSliceStream(slices[itemIndex]);
+            BluraySpanStream stream;
+            if (mode.Equals("pl", StringComparison.OrdinalIgnoreCase))
+            {
+                stream = disc.OpenPlaylistStream(playlist);
+            }
+            else if (mode.Equals("item", StringComparison.OrdinalIgnoreCase) && parts.Length >= 4 &&
+                     int.TryParse(parts[3], out var itemIndex) && itemIndex >= 0 && itemIndex < playlist.Items.Count)
+            {
+                var slices = disc.ResolvePlaylistSlices(playlist);
+                stream = disc.OpenSliceStream(slices[itemIndex]);
+            }
+            else
+            {
+                return MpvInterop.MpvErrorLoadingFailed;
+            }
+
+            if (stream.Length <= 0)
+            {
+                stream.Dispose();
+                return MpvInterop.MpvErrorLoadingFailed;
+            }
+
             var cookie = (nint)Interlocked.Increment(ref _nextCookieId);
             ActiveStreams[cookie] = new StreamSession(stream);
 

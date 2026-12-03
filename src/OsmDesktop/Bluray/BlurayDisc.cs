@@ -247,8 +247,9 @@ internal sealed class BlurayDisc : IDisposable
             main.IsMainFeature = true;
             main.CategoryLabel = "正片";
 
-            // 5. Verify first playable clip is not AACS/BD+ encrypted (check 192-byte BDAV sync byte 0x47 at +4)
-            VerifyDecryptedSample(fs, streamEntries[main.Items[0].ClipFileName], hasAacs, ct);
+            // 5. Verify largest playable clip is not AACS/BD+ encrypted (check 192-byte BDAV sync byte 0x47 at +4)
+            var checkItem = main.Items.OrderByDescending(i => streamSizes.GetValueOrDefault(i.ClipFileName)).First();
+            VerifyDecryptedSample(fs, streamEntries[checkItem.ClipFileName], hasAacs, ct);
 
             // 6. Build deduplicated, sorted menu list (Main Feature -> Alternate Editions/Branches -> Bonus Features)
             var menuPlaylists = BuildMenuPlaylists(allPlaylists, main);
@@ -283,6 +284,16 @@ internal sealed class BlurayDisc : IDisposable
     {
         lock (_sliceLock)
         {
+            // Batch prefetch UDF File Entries for all clips in this playlist in 1 Range request.
+            var uncachedEntries = playlist.Items
+                .Select(i => i.ClipFileName)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(name => !_streamSpanCache.ContainsKey(name) && _streamEntries.ContainsKey(name))
+                .Select(name => _streamEntries[name])
+                .ToList();
+            if (uncachedEntries.Count > 1)
+                _fs.PrefetchEntries(uncachedEntries, includeData: false, ct);
+
             var slices = new List<BlurayClipSlice>(playlist.Items.Count);
             foreach (var item in playlist.Items)
             {
@@ -301,20 +312,20 @@ internal sealed class BlurayDisc : IDisposable
                 long startByte = 0;
                 long endByte = fileSize;
 
-                // Use CLPI EP_map to trim sub-clip PlayItems when IN_time/OUT_time select a slice of the M2TS.
-                if (item.OutTime > item.InTime && TryGetEpMap(item.ClipId, ct, out var epMap) && epMap.Count >= 2)
+                // Only use CLPI EP_map trimming when a PlayItem genuinely selects a sub-range (< 95%) of a clip.
+                if (item.OutTime > item.InTime && TryGetEpMap(item.ClipId, ct, out var epMap) && epMap.Count >= 4)
                 {
                     var firstPts = epMap[0].Pts45k;
                     var lastPts = epMap[^1].Pts45k;
                     var clipDurSec = lastPts > firstPts ? (lastPts - firstPts) / 45000.0 : 0;
-                    // Only slice if the PlayItem trims more than 3 seconds off either end of the clip.
-                    if (clipDurSec > 0 && item.DurationSeconds < clipDurSec - 3.0)
+                    if (clipDurSec > 10.0 && item.DurationSeconds > 0 && item.DurationSeconds < clipDurSec * 0.95)
                     {
                         var startSpn = FindSpnAtOrBefore(epMap, item.InTime);
                         var endSpn = FindSpnAfter(epMap, item.OutTime);
                         var sByte = startSpn * 192L;
                         var eByte = endSpn > 0 ? Math.Min(fileSize, endSpn * 192L) : fileSize;
-                        if (eByte > sByte + 192 * 32)
+                        var minReasonable = (long)(fileSize * (item.DurationSeconds / clipDurSec) * 0.35);
+                        if (eByte > sByte + 192 * 64 && (eByte - sByte) >= minReasonable)
                         {
                             startByte = sByte;
                             endByte = eByte;
@@ -336,29 +347,27 @@ internal sealed class BlurayDisc : IDisposable
         }
     }
 
+    public BluraySpanStream OpenPlaylistStream(BlurayPlaylist playlist, CancellationToken ct = default)
+    {
+        var slices = ResolvePlaylistSlices(playlist, ct);
+        var allSpans = new List<BluraySpan>();
+        foreach (var slice in slices)
+            allSpans.AddRange(slice.PhysicalSpans);
+        return _fs.Source.OpenSpanStream(allSpans);
+    }
+
     public BluraySpanStream OpenSliceStream(BlurayClipSlice slice)
     {
         return _fs.Source.OpenSpanStream(slice.PhysicalSpans);
     }
 
     /// <summary>
-    /// Builds the mpv playback URL for a playlist:
-    /// - Single-clip playlist: direct `osm-bd://{discId}/item/{playlistId}/0` (zero EDL overhead).
-    /// - Multi-clip playlist: `edl://osm-bd://{discId}/item/{playlistId}/0;osm-bd://...` so mpv merges
-    ///   each PlayItem seamlessly with exact timeline duration and clean PTS across non-seamless boundaries.
+    /// Builds a unified `osmbd://` virtual M2TS stream URL for both single-clip and multi-clip
+    /// Seamless Branching playlists (matching libbluray's continuous bd_read byte stream without mpv edl://).
     /// </summary>
     public string BuildMpvUrl(BlurayPlaylist playlist)
     {
-        if (playlist.Items.Count <= 1)
-            return $"osmbd://{DiscId}/item/{playlist.Id}/0";
-
-        var sb = new StringBuilder("edl://");
-        for (var i = 0; i < playlist.Items.Count; i++)
-        {
-            if (i > 0) sb.Append(';');
-            sb.Append($"osmbd://{DiscId}/item/{playlist.Id}/{i}");
-        }
-        return sb.ToString();
+        return $"osmbd://{DiscId}/pl/{playlist.Id}";
     }
 
     private bool TryGetEpMap(string clipId, CancellationToken ct, out List<(uint Pts45k, long Spn)> map)
@@ -748,6 +757,8 @@ internal sealed class BlurayDisc : IDisposable
         if (coarseStart + numCoarse * 8 > data.Length || fineStart + numFine * 4 > data.Length)
             return result;
 
+        uint prevPts = 0;
+        long prevSpn = -1;
         for (var c = 0; c < numCoarse; c++)
         {
             var cOff = coarseStart + c * 8;
@@ -769,8 +780,13 @@ internal sealed class BlurayDisc : IDisposable
                 var w = BE32(data, fOff);
                 var ptsFine = (w >> 17) & 0x7FFu;
                 var spnFine = w & 0x1FFFFu;
-                var pts45k = (ptsCoarse << 18) | (ptsFine << 8);
+                // Bit 0 of ptsCoarse overlaps bit 10 of ptsFine (bit 19 of 90 kHz PTS); mask it before ORing.
+                var pts45k = ((ptsCoarse & ~1u) << 18) | (ptsFine << 8);
                 var spn = (long)((spnCoarse & ~0x1FFFFu) | spnFine);
+                if (prevSpn >= 0 && (spn < prevSpn || pts45k < prevPts))
+                    continue;
+                prevPts = pts45k;
+                prevSpn = spn;
                 result.Add((pts45k, spn));
             }
         }
