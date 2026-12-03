@@ -656,11 +656,6 @@ internal sealed class PlayerForm : Form, IMessageFilter
             ShowBufferingSpinner("正在解析蓝光原盘目录…");
             StartBlurayOpen(command, probeFirst: false);
         }
-        else if (ShouldProbeForBlurayIso(command))
-        {
-            ShowBufferingSpinner("正在加载硬解播放…");
-            StartBlurayOpen(command, probeFirst: true);
-        }
         else
         {
             _mpv!.Load(command.Url!, command.Headers, command.StartTime, command.Rate, command.UserAgent);
@@ -966,19 +961,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         return url.EndsWith(".iso", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool ShouldProbeForBlurayIso(BridgeMessage command)
-    {
-        var url = (command.Url ?? "").Trim();
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
-        if (!uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
-            !uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        var ext = Path.GetExtension(Uri.UnescapeDataString(uri.AbsolutePath));
-        return string.IsNullOrEmpty(ext) || ext.Equals(".strm", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private void StartBlurayOpen(BridgeMessage command, bool probeFirst)
+    private void StartBlurayOpen(BridgeMessage command, bool probeFirst, string? fallbackError = null)
     {
         var gen = Interlocked.Increment(ref _blurayGeneration);
         var cts = new CancellationTokenSource();
@@ -1022,8 +1005,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
                             if (Volatile.Read(ref _blurayGeneration) != gen || _closingApp || _activePlay != command)
                                 return;
                             _blurayLoading = false;
-                            _mpv?.Load(command.Url!, command.Headers, command.StartTime, command.Rate, command.UserAgent);
-                            PushOverlayState();
+                            OnPlaybackError(fallbackError ?? "播放失败：unrecognized file format");
                         });
                         return;
                     }
@@ -1230,8 +1212,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
         {
             _blurayFallbackAttempted = true;
             ShowOverlay(null);
-            ShowBufferingSpinner("检测到未知封装，尝试蓝光原盘解析…");
-            StartBlurayOpen(_activePlay, probeFirst: true);
+            ShowBufferingSpinner("检测到蓝光原盘格式，正在解析…");
+            StartBlurayOpen(_activePlay, probeFirst: true, fallbackError: message);
             return;
         }
         if (_blurayDisc != null || _blurayLoading)
