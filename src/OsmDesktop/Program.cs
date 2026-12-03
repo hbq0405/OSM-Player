@@ -90,7 +90,8 @@ internal static class Program
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
             var json = JsonSerializer.Serialize(command);
-            http.PostAsync($"http://127.0.0.1:{port}/play", new StringContent(json, Encoding.UTF8, "application/json"))
+            var endpoint = command.Type.Equals("pair", StringComparison.OrdinalIgnoreCase) ? "/pair" : "/play";
+            http.PostAsync($"http://127.0.0.1:{port}{endpoint}", new StringContent(json, Encoding.UTF8, "application/json"))
                 .GetAwaiter().GetResult();
         }
         catch { }

@@ -2,6 +2,13 @@ using System.Text.Json;
 
 namespace OsmDesktop;
 
+internal sealed class PairedServerEntry
+{
+    public string ApiOrigin { get; set; } = "";
+    public string ClientId { get; set; } = "";
+    public string Token { get; set; } = "";
+}
+
 internal sealed class AppSettings
 {
     public int ListenPort { get; set; } = 48621;
@@ -15,6 +22,7 @@ internal sealed class AppSettings
     public bool AutoCheckUpdates { get; set; } = true;
     public string GitHubRepo { get; set; } = "hbq0405/OSM-Player";
     public string UpdateMirrorPrefix { get; set; } = "";
+    public List<PairedServerEntry> PairedServers { get; set; } = new();
 
     private static string SettingsPath =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OSM-Player", "settings.json");
@@ -26,11 +34,40 @@ internal sealed class AppSettings
             if (File.Exists(SettingsPath))
             {
                 var json = File.ReadAllText(SettingsPath);
-                return JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
+                var loaded = JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
+                loaded.PairedServers ??= new List<PairedServerEntry>();
+                return loaded;
             }
         }
         catch { }
         return new AppSettings();
+    }
+
+    public bool UpsertPairedServer(string apiOrigin, string clientId, string token)
+    {
+        var origin = (apiOrigin ?? "").Trim().TrimEnd('/');
+        var cid = (clientId ?? "").Trim();
+        var tok = (token ?? "").Trim();
+        if (string.IsNullOrEmpty(origin) || string.IsNullOrEmpty(cid) || string.IsNullOrEmpty(tok))
+            return false;
+
+        PairedServers ??= new List<PairedServerEntry>();
+        var existing = PairedServers.FirstOrDefault(s =>
+            s.ApiOrigin.Equals(origin, StringComparison.OrdinalIgnoreCase) &&
+            s.ClientId.Equals(cid, StringComparison.Ordinal));
+        if (existing != null)
+        {
+            if (existing.Token == tok) return false;
+            existing.Token = tok;
+        }
+        else
+        {
+            PairedServers.Add(new PairedServerEntry { ApiOrigin = origin, ClientId = cid, Token = tok });
+            if (PairedServers.Count > 8)
+                PairedServers.RemoveAt(0);
+        }
+        Save();
+        return true;
     }
 
     public void Save()

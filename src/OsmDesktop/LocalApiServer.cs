@@ -8,6 +8,7 @@ internal sealed class LocalApiServer : IDisposable
 {
     private readonly HttpListener _listener = new();
     private readonly PlayerForm _player;
+    private readonly ServerRelayClient _relay;
     private readonly CancellationTokenSource _cts = new();
     private readonly object _eventsLock = new();
     private readonly List<PlayerEventRecord> _events = new();
@@ -21,9 +22,10 @@ internal sealed class LocalApiServer : IDisposable
 
     public int Port { get; }
 
-    public LocalApiServer(PlayerForm player, int port)
+    public LocalApiServer(PlayerForm player, ServerRelayClient relay, int port)
     {
         _player = player;
+        _relay = relay;
         Port = port;
         _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
         _player.ActionRequested += RecordAction;
@@ -112,7 +114,7 @@ internal sealed class LocalApiServer : IDisposable
                 return;
             }
 
-            if ((path == "/play" || path == "/command") && req.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase))
+            if ((path == "/play" || path == "/command" || path == "/pair") && req.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase))
             {
                 using var reader = new StreamReader(req.InputStream, Encoding.UTF8);
                 var body = await reader.ReadToEndAsync();
@@ -120,6 +122,13 @@ internal sealed class LocalApiServer : IDisposable
                 if (message == null)
                 {
                     await WriteJsonAsync(res, 400, new { ok = false, error = "invalid_json" });
+                    return;
+                }
+
+                if (path == "/pair" || message.Type.Equals("pair", StringComparison.OrdinalIgnoreCase))
+                {
+                    await OnUiAsync(() => { _relay.MaybePairFromCommand(message); return true; });
+                    await WriteJsonAsync(res, 200, new { ok = true, paired = true });
                     return;
                 }
 
@@ -131,7 +140,12 @@ internal sealed class LocalApiServer : IDisposable
                         return;
                     }
                     message.Type = "play";
-                    await OnUiAsync(() => { _player.Play(message); return true; });
+                    await OnUiAsync(() =>
+                    {
+                        _relay.MaybePairFromCommand(message);
+                        _player.Play(message);
+                        return true;
+                    });
                     await WriteJsonAsync(res, 200, new { ok = true, sessionId = message.SessionId ?? "" });
                     return;
                 }

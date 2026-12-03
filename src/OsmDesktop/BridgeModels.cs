@@ -19,6 +19,12 @@ internal sealed class BridgeMessage
     [JsonPropertyName("apiOrigin")]
     public string? ApiOrigin { get; set; }
 
+    [JsonPropertyName("clientId")]
+    public string? ClientId { get; set; }
+
+    [JsonPropertyName("token")]
+    public string? Token { get; set; }
+
     [JsonPropertyName("directReport")]
     public bool DirectReport { get; set; }
 

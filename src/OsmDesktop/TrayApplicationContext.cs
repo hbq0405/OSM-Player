@@ -12,10 +12,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private readonly AppSettings _settings;
     private readonly PlayerForm _player;
+    private readonly ServerRelayClient _relay;
     private readonly LocalApiServer _server;
     private readonly GitHubUpdater _updater;
     private readonly NotifyIcon _trayIcon;
     private readonly Icon _icon;
+    private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _autoStartItem;
     private readonly ToolStripMenuItem _updateItem;
     private UpdateReleaseInfo? _availableUpdate;
@@ -27,11 +29,19 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _player = new PlayerForm(settings);
         _ = _player.Handle; // Create Win32 handle immediately so UI BeginInvoke works while hidden.
 
-        _server = new LocalApiServer(_player, settings.ListenPort);
+        _relay = new ServerRelayClient(settings, _player);
+        _server = new LocalApiServer(_player, _relay, settings.ListenPort);
         _server.Start();
 
         _updater = new GitHubUpdater(settings);
         _icon = BuildTrayIcon();
+
+        _statusItem = new ToolStripMenuItem($"OSM 浮窗挂件 v{GitHubUpdater.CurrentVersion.ToString(3)}") { Enabled = false };
+        _relay.StatusChanged += () =>
+        {
+            if (!_player.IsDisposed && _player.IsHandleCreated)
+                _player.BeginInvoke(UpdateTrayStatus);
+        };
 
         _autoStartItem = new ToolStripMenuItem("开机自动启动")
         {
@@ -44,7 +54,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _updateItem.Click += async (_, _) => await OnUpdateMenuClickAsync();
 
         var menu = new ContextMenuStrip();
-        menu.Items.Add($"OSM 浮窗挂件 v{GitHubUpdater.CurrentVersion.ToString(3)} (127.0.0.1:{settings.ListenPort})").Enabled = false;
+        menu.Items.Add(_statusItem);
         menu.Items.Add(new ToolStripSeparator());
 
         var snapItem = new ToolStripMenuItem("重置到右下角");
@@ -86,12 +96,31 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
         else
         {
-            if (initialCommand != null && !string.IsNullOrWhiteSpace(initialCommand.Url))
-                _player.Play(initialCommand);
+            _relay.StartSavedServers();
+            if (initialCommand != null)
+            {
+                _relay.MaybePairFromCommand(initialCommand);
+                if (initialCommand.Type.Equals("pair", StringComparison.OrdinalIgnoreCase))
+                {
+                    _trayIcon.ShowBalloonTip(3500, "OSM 浮窗挂件配对成功", "已完成同源信令配对，后续在浏览器播放不再弹出确认框。", ToolTipIcon.Info);
+                }
+                else if (!string.IsNullOrWhiteSpace(initialCommand.Url))
+                {
+                    _player.Play(initialCommand);
+                }
+            }
+            UpdateTrayStatus();
 
             if (settings.AutoCheckUpdates)
                 _ = CheckUpdateSilentlyAsync();
         }
+    }
+
+    private void UpdateTrayStatus()
+    {
+        var count = _relay.ConnectedCount;
+        var suffix = count > 0 ? $" · 已配对 {count} 站（零弹窗）" : $" · 127.0.0.1:{_settings.ListenPort}";
+        _statusItem.Text = $"OSM 浮窗挂件 v{GitHubUpdater.CurrentVersion.ToString(3)}{suffix}";
     }
 
     private async Task CheckUpdateSilentlyAsync()
@@ -296,6 +325,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _trayIcon.Dispose();
         _updater.Dispose();
         _server.Dispose();
+        _relay.Dispose();
         _player.Shutdown();
         _player.Dispose();
         _icon.Dispose();
