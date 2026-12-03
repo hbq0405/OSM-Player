@@ -7,8 +7,10 @@ internal readonly record struct LinkedCue(double Position, double VideoGain);
 internal sealed class LinkedAudioSyncController : IDisposable
 {
     private const double FadeDurationSeconds = 0.24;
-    private const double MaxDriftSeconds = 0.30;
-    private const int SeekCooldownMs = 350;
+    private const double SoftSyncDeadzoneSeconds = 0.08;
+    private const double HardSeekThresholdSeconds = 0.85;
+    private const int SeekCooldownMs = 1200;
+    private const int PostSeekSettleMs = 650;
 
     private readonly AppSettings _settings;
     private readonly Action<string, int> _showOsd;
@@ -30,6 +32,7 @@ internal sealed class LinkedAudioSyncController : IDisposable
     private bool _appliedVideoMuted;
     private double _appliedAudioVol = -1;
     private bool _appliedAudioMuted = true;
+    private double _appliedAudioSpeed = 1.0;
     private bool _failed;
     private bool _disposed;
 
@@ -38,6 +41,7 @@ internal sealed class LinkedAudioSyncController : IDisposable
     public bool Busy { get; private set; }
     public bool Ready { get; private set; }
     public bool Active { get; private set; }
+    public int HardSeekCount { get; private set; }
     public string AudioCodec => _audio?.AudioCodec ?? "";
     public int AudioChannels => _audio?.AudioChannels ?? 0;
     public int AudioSampleRate => _audio?.AudioSampleRate ?? 0;
@@ -99,6 +103,7 @@ internal sealed class LinkedAudioSyncController : IDisposable
         Busy = false;
         Ready = false;
         Active = false;
+        HardSeekCount = 0;
         _failed = false;
         _loadedUrl = "";
         _headers = null;
@@ -112,6 +117,7 @@ internal sealed class LinkedAudioSyncController : IDisposable
         _lastSeekStamp = 0;
         _appliedVideoVol = -1;
         _appliedAudioVol = -1;
+        _appliedAudioSpeed = 1.0;
 
         _audio?.Stop();
         ApplyOutputVolumes(video, masterVolume, masterMuted, force: true);
@@ -190,14 +196,16 @@ internal sealed class LinkedAudioSyncController : IDisposable
 
             if (Ready && !string.Equals(_loadedUrl, msg.Url, StringComparison.Ordinal))
             {
-                EnsureAudioEngine(video);
+                EnsureAudioEngine();
                 _loadedUrl = msg.Url!;
                 var initialCue = video != null ? EvaluateCue(_segments, _sharedTimeline, video.CurrentTime) : null;
                 var startAt = initialCue?.Position ?? 0;
                 _audio!.SetVolumeSilent(0, true);
                 _appliedAudioVol = 0;
                 _appliedAudioMuted = true;
-                _audio.Load(_loadedUrl, _headers, startAt, video?.Speed, _userAgent);
+                _appliedAudioSpeed = video?.Speed ?? 1.0;
+                _lastSeekStamp = Stopwatch.GetTimestamp();
+                _audio.Load(_loadedUrl, _headers, startAt, _appliedAudioSpeed, _userAgent);
                 if (!Enabled || (video?.Paused ?? true))
                     _audio.SetPaused(true);
             }
@@ -213,7 +221,6 @@ internal sealed class LinkedAudioSyncController : IDisposable
             return;
         }
 
-        // Idle or toggle-only update
         Busy = false;
         if (msg.LinkedAudioEnabled.HasValue)
         {
@@ -273,29 +280,46 @@ internal sealed class LinkedAudioSyncController : IDisposable
         }
 
         var targetPos = cue.Value.Position;
-        var drift = Math.Abs(_audio.CurrentTime - targetPos);
+        // Positive signedDrift means audio is behind video (needs to speed up slightly).
+        var signedDrift = targetPos - _audio.CurrentTime;
+        var absDrift = Math.Abs(signedDrift);
+        var msSinceSeek = _lastSeekStamp > 0 ? (now - _lastSeekStamp) * 1000.0 / Stopwatch.Frequency : SeekCooldownMs + 1;
 
-        if (drift > MaxDriftSeconds)
+        // Hard seek ONLY for real jumps (user scrubbed/skipped or initial misalignment > 0.85s).
+        if (absDrift > HardSeekThresholdSeconds)
         {
-            if (Active)
-                RestoreVideoAudioImmediate(video, masterVolume, masterMuted);
-
-            var msSinceSeek = _lastSeekStamp > 0 ? (now - _lastSeekStamp) * 1000.0 / Stopwatch.Frequency : SeekCooldownMs + 1;
             if (msSinceSeek >= SeekCooldownMs)
             {
+                if (Active)
+                    RestoreVideoAudioImmediate(video, masterVolume, masterMuted);
                 _lastSeekStamp = now;
-                _audio.SeekAbsolute(targetPos);
+                HardSeekCount++;
+                // Lead slightly (+0.08s) to compensate for async seek latency while video keeps advancing.
+                _audio.SeekAbsolute(Math.Max(0, targetPos + 0.08 * video.Speed), exact: true);
+                if (_audio.Paused) _audio.SetPaused(false);
             }
             return;
         }
 
-        if (Math.Abs(_audio.Speed - video.Speed) > 0.01)
-            _audio.SetSpeedSilent(video.Speed);
-
+        // Start audio engine if still paused before fading in.
         if (_audio.Paused)
         {
+            ApplyAudioSpeed(video.Speed);
             _audio.SetPaused(false);
             return;
+        }
+
+        // Wait briefly after a hard seek so time-pos settles cleanly before judging soft sync.
+        if (msSinceSeek >= PostSeekSettleMs)
+        {
+            var desiredSpeed = video.Speed;
+            if (absDrift > SoftSyncDeadzoneSeconds)
+            {
+                // Smooth PLL speed nudge (±5% max) pulls audio into exact lock with zero stutter or seek!
+                var factor = Math.Clamp(1.0 + signedDrift * 0.12, 0.95, 1.05);
+                desiredSpeed = Math.Clamp(video.Speed * factor, 0.25, 4.0);
+            }
+            ApplyAudioSpeed(desiredSpeed);
         }
 
         if (!Active)
@@ -308,6 +332,16 @@ internal sealed class LinkedAudioSyncController : IDisposable
         _targetVideoGain = cue.Value.VideoGain;
         StepFade(dt);
         ApplyOutputVolumes(video, masterVolume, masterMuted);
+    }
+
+    private void ApplyAudioSpeed(double speed)
+    {
+        if (_audio == null) return;
+        if (Math.Abs(speed - _appliedAudioSpeed) >= 0.008)
+        {
+            _appliedAudioSpeed = speed;
+            _audio.SetSpeedSilent(speed);
+        }
     }
 
     public void ApplyOutputVolumes(MpvPlayer? video, double masterVolume, bool masterMuted, bool force = false)
@@ -378,7 +412,7 @@ internal sealed class LinkedAudioSyncController : IDisposable
             _videoGain = Math.Max(_targetVideoGain, _videoGain - step);
     }
 
-    private void EnsureAudioEngine(MpvPlayer? video)
+    private void EnsureAudioEngine()
     {
         if (_audio != null) return;
         _audio = new MpvPlayer(0, _settings.AllowInsecureTls, initialVolume: 0, audioOnly: true);

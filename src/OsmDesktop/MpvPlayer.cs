@@ -70,6 +70,9 @@ internal sealed class MpvPlayer : IDisposable
         {
             SetOption("vo", "null");
             SetOption("vid", "no");
+            SetOption("hr-seek", "yes");
+            SetOption("audio-pitch-correction", "yes");
+            SetOption("demuxer-readahead-secs", "180");
         }
         else
         {
@@ -82,6 +85,7 @@ internal sealed class MpvPlayer : IDisposable
             SetOption("sub-font-size", "46");
             SetOption("osd-font-size", "26");
             SetOption("osd-duration", "1600");
+            SetOption("demuxer-readahead-secs", "60");
         }
 
         SetOption("keep-open", "yes");
@@ -91,9 +95,8 @@ internal sealed class MpvPlayer : IDisposable
         SetOption("input-vo-keyboard", "no");
         SetOption("cursor-autohide", "no");
         SetOption("cache", "yes");
-        SetOption("demuxer-max-bytes", audioOnly ? "64MiB" : "256MiB");
-        SetOption("demuxer-max-back-bytes", audioOnly ? "32MiB" : "64MiB");
-        SetOption("demuxer-readahead-secs", "60");
+        SetOption("demuxer-max-bytes", audioOnly ? "128MiB" : "256MiB");
+        SetOption("demuxer-max-back-bytes", audioOnly ? "64MiB" : "64MiB");
         SetOption("network-timeout", "20");
         SetOption("audio-channels", "auto-safe");
         SetOption("tls-verify", allowInsecureTls ? "no" : "yes");
@@ -237,14 +240,14 @@ internal sealed class MpvPlayer : IDisposable
 
     public void TogglePause() => SetPaused(!Paused);
 
-    public void SeekAbsolute(double seconds)
+    public void SeekAbsolute(double seconds, bool exact = false)
     {
         var target = Math.Max(0, seconds);
         lock (_lock)
         {
             if (_handle == 0 || _disposing) return;
             _eofFiredForCurrentFile = false;
-            CommandAsyncLocked("seek", target.ToString("0.###", CultureInfo.InvariantCulture), "absolute");
+            CommandAsyncLocked("seek", target.ToString("0.###", CultureInfo.InvariantCulture), exact ? "absolute+exact" : "absolute");
         }
     }
 

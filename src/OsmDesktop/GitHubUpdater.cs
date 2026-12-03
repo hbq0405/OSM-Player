@@ -40,10 +40,12 @@ internal sealed class GitHubUpdater : IDisposable
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd(ua);
         _http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        _http.DefaultRequestHeaders.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
 
         var noRedirectHandler = new HttpClientHandler { AllowAutoRedirect = false };
         _noRedirectHttp = new HttpClient(noRedirectHandler) { Timeout = TimeSpan.FromSeconds(15) };
         _noRedirectHttp.DefaultRequestHeaders.UserAgent.ParseAdd(ua);
+        _noRedirectHttp.DefaultRequestHeaders.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
     }
 
     public async Task<UpdateReleaseInfo?> CheckForUpdateAsync(CancellationToken ct = default)
@@ -52,15 +54,8 @@ internal sealed class GitHubUpdater : IDisposable
         LastError = null;
         LastCheckUtc = DateTime.UtcNow;
 
-        // 1) Try GitHub Releases API first (confirms assets are uploaded).
-        var (apiOk, apiRelease, apiError) = await CheckViaApiAsync(ct);
-        if (apiOk)
-        {
-            LastCheckSucceeded = true;
-            return apiRelease;
-        }
-
-        // 2) Fallback to https://github.com/{repo}/releases/latest redirect (immune to 60/hr unauthenticated API rate limit).
+        // 1) Prefer github.com/releases/latest redirect first: immune to 60/hr unauthenticated API rate limits
+        //    so frequent background checks (every 5 min) never hit 403.
         var (redirectOk, redirectRelease, redirectError) = await CheckViaRedirectAsync(ct);
         if (redirectOk)
         {
@@ -68,7 +63,15 @@ internal sealed class GitHubUpdater : IDisposable
             return redirectRelease;
         }
 
-        LastError = redirectError ?? apiError ?? "无法连接 GitHub";
+        // 2) Fallback to GitHub Releases JSON API.
+        var (apiOk, apiRelease, apiError) = await CheckViaApiAsync(ct);
+        if (apiOk)
+        {
+            LastCheckSucceeded = true;
+            return apiRelease;
+        }
+
+        LastError = apiError ?? redirectError ?? "无法连接 GitHub";
         return null;
     }
 

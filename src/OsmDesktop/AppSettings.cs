@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace OsmDesktop;
 
@@ -31,6 +32,9 @@ internal sealed class AppSettings
     public int DanmakuOpacity { get; set; } = 85;
     public double DanmakuSpeed { get; set; } = 1.0;
     public List<PairedServerEntry> PairedServers { get; set; } = new();
+
+    [JsonIgnore]
+    public bool ReadOnly { get; set; }
 
     private static string SettingsPath =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OSM-Player", "settings.json");
@@ -80,6 +84,7 @@ internal sealed class AppSettings
 
     public void Save()
     {
+        if (ReadOnly) return;
         try
         {
             var dir = Path.GetDirectoryName(SettingsPath)!;

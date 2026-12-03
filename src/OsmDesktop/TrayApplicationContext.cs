@@ -9,9 +9,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
 {
     private const string AutoStartRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AutoStartName = "OSM-Player";
-    private static readonly TimeSpan PeriodicCheckInterval = TimeSpan.FromMinutes(30);
-    private static readonly TimeSpan PlayTriggeredCooldown = TimeSpan.FromMinutes(15);
-    private static readonly TimeSpan FailedRetryCooldown = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan PeriodicCheckInterval = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan PlayTriggeredCooldown = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan MenuOpenCooldown = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan FailedRetryCooldown = TimeSpan.FromMinutes(1);
 
     private readonly AppSettings _settings;
     private readonly PlayerForm _player;
@@ -75,6 +76,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _updateItem.Click += async (_, _) => await OnUpdateMenuClickAsync();
 
         var menu = new ContextMenuStrip();
+        menu.Opening += (_, _) =>
+        {
+            if (!_settings.AutoCheckUpdates || _updating || _checkingUpdate || _availableUpdate != null) return;
+            if (DateTime.UtcNow - _updater.LastCheckUtc >= MenuOpenCooldown)
+                _ = CheckUpdateSilentlyAsync(initialDelayMs: 0, allowRetry: false);
+        };
         menu.Items.Add(_statusItem);
         menu.Items.Add(new ToolStripSeparator());
 
@@ -140,7 +147,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             if (settings.AutoCheckUpdates)
             {
                 _updateCheckTimer.Start();
-                _ = CheckUpdateSilentlyAsync(initialDelayMs: 4000, allowRetry: true);
+                _ = CheckUpdateSilentlyAsync(initialDelayMs: 2000, allowRetry: true);
             }
         }
     }
@@ -370,7 +377,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 if (engine.AudioChannels > 0) audioCh = engine.AudioChannels;
             }
 
-            var linkedReady = !linkedAudioTested || linkedAudioActiveSeen;
+            var linkedReady = !linkedAudioTested || (linkedAudioActiveSeen && maxTime >= 2.2);
             if (maxTime >= 0.8 && videoW > 0 && audioCh > 0 && linkedReady)
             {
                 visible = _player.Visible;
@@ -396,10 +403,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
             new StringContent("{\"type\":\"stop\",\"sessionId\":\"smoke-http-1\"}", System.Text.Encoding.UTF8, "application/json"));
         var stopOk = stopRes.IsSuccessStatusCode && !_player.Visible;
 
+        var linkedHardSeeks = _player.LinkedAudioHardSeekCount;
         var ok = pnaAllowed && healthOk && updaterParserOk && playOk && stopOk
             && maxTime >= 0.8 && videoW > 0 && audioCh > 0 && visible && topMost && framelessMini
             && trueFullscreenVideo100Pct && returnedMini
-            && (!linkedAudioTested || linkedAudioActiveSeen);
+            && (!linkedAudioTested || (linkedAudioActiveSeen && linkedHardSeeks <= 1));
 
         var report = new
         {
@@ -412,6 +420,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             stopOk,
             linkedAudioTested,
             linkedAudioActiveSeen,
+            linkedHardSeeks,
             maxTime = Math.Round(maxTime, 3),
             videoCodec,
             audioCodec,

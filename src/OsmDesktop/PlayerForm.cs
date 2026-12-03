@@ -83,6 +83,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     public bool IsFullscreen => _isFullscreen;
     public bool IsPlayingActive => _activePlay != null && Visible;
     public MpvPlayer? Engine => _mpv;
+    public int LinkedAudioHardSeekCount => _linkedAudio.HardSeekCount;
     public Rectangle VideoHostBounds => _videoHost.Bounds;
 
     public PlayerForm(AppSettings settings)

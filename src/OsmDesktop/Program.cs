@@ -28,7 +28,9 @@ internal static class Program
                 protocolUri = args[i];
         }
 
-        if (string.IsNullOrWhiteSpace(smokeMedia))
+        if (!string.IsNullOrWhiteSpace(smokeMedia))
+            settings.ReadOnly = true;
+        else
             RegisterProtocolHandler();
 
         var initialCommand = TryDecodeProtocolPlay(protocolUri);

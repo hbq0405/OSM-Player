@@ -24,7 +24,7 @@ internal sealed class UpdateToastForm : Form
         Height = 96;
         Padding = new Padding(14, 10, 12, 10);
 
-        _autoHideTimer = new System.Windows.Forms.Timer { Interval = 12000 };
+        _autoHideTimer = new System.Windows.Forms.Timer { Interval = 15000 };
         _autoHideTimer.Tick += (_, _) =>
         {
             _autoHideTimer.Stop();
@@ -97,6 +97,13 @@ internal sealed class UpdateToastForm : Form
             cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
             return cp;
         }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        using var pen = new Pen(PlayerTheme.Accent, 1.5f);
+        e.Graphics.DrawRectangle(pen, 1, 1, Width - 3, Height - 3);
     }
 
     protected override void OnHandleCreated(EventArgs e)
