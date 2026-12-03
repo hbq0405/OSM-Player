@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace OsmDesktop;
@@ -74,7 +75,7 @@ internal sealed class GitHubUpdater : IDisposable
         }
     }
 
-    public async Task<string> DownloadAndApplyUpdateAsync(UpdateReleaseInfo release, CancellationToken ct = default)
+    public async Task<string> DownloadAndApplyUpdateAsync(UpdateReleaseInfo release, CancellationToken ct = default, bool launchSwapper = true)
     {
         var workRoot = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -88,11 +89,14 @@ internal sealed class GitHubUpdater : IDisposable
         using (var dlClient = new HttpClient { Timeout = TimeSpan.FromMinutes(5) })
         {
             dlClient.DefaultRequestHeaders.UserAgent.ParseAdd($"OSM-Player/{CurrentVersion.ToString(3)}");
-            using var res = await dlClient.GetAsync(release.ZipUrl, HttpCompletionOption.ResponseHeadersRead, ct);
-            res.EnsureSuccessStatusCode();
-            await using var src = await res.Content.ReadAsStreamAsync(ct);
-            await using var dst = File.Create(zipPath);
-            await src.CopyToAsync(dst, ct);
+            using (var res = await dlClient.GetAsync(release.ZipUrl, HttpCompletionOption.ResponseHeadersRead, ct))
+            {
+                res.EnsureSuccessStatusCode();
+                await using var src = await res.Content.ReadAsStreamAsync(ct);
+                await using var dst = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                await src.CopyToAsync(dst, ct);
+                await dst.FlushAsync(ct);
+            }
 
             if (!string.IsNullOrWhiteSpace(release.Sha256Url))
             {
@@ -100,7 +104,7 @@ internal sealed class GitHubUpdater : IDisposable
                 var expected = expectedRaw.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.ToLowerInvariant();
                 if (!string.IsNullOrEmpty(expected))
                 {
-                    await using var verifyStream = File.OpenRead(zipPath);
+                    await using var verifyStream = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
                     var actual = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream, ct)).ToLowerInvariant();
                     if (!actual.Equals(expected, StringComparison.OrdinalIgnoreCase))
                         throw new InvalidOperationException("更新包 SHA-256 校验失败，已取消更新。");
@@ -117,23 +121,35 @@ internal sealed class GitHubUpdater : IDisposable
         var scriptPath = Path.Combine(workRoot, "apply-update.ps1");
 
         var script = $$"""
-            $ErrorActionPreference = 'SilentlyContinue'
-            for ($i = 0; $i -lt 40; $i++) {
+            $ErrorActionPreference = 'Stop'
+            for ($i = 0; $i -lt 60; $i++) {
               if (-not (Get-Process -Id {{pid}} -ErrorAction SilentlyContinue)) { break }
               Start-Sleep -Milliseconds 250
             }
-            Copy-Item -Path "{{stageDir}}\*" -Destination "{{appDir}}" -Recurse -Force
+            Start-Sleep -Milliseconds 400
+            for ($attempt = 0; $attempt -lt 10; $attempt++) {
+              try {
+                Copy-Item -Path "{{stageDir}}\*" -Destination "{{appDir}}" -Recurse -Force
+                break
+              } catch {
+                Start-Sleep -Milliseconds 350
+              }
+            }
             Start-Process -FilePath "{{exePath}}"
             """;
-        await File.WriteAllTextAsync(scriptPath, script, ct);
+        // Write UTF-8 with BOM so Windows PowerShell 5.1 handles non-ASCII paths cleanly.
+        await File.WriteAllTextAsync(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct);
 
-        Process.Start(new ProcessStartInfo
+        if (launchSwapper)
         {
-            FileName = "powershell.exe",
-            Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
-            UseShellExecute = false,
-            CreateNoWindow = true
-        });
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+        }
 
         return scriptPath;
     }
