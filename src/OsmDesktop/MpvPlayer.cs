@@ -98,6 +98,7 @@ internal sealed class MpvPlayer : IDisposable
             SetOption("hwdec", "auto-safe");
             SetOption("tone-mapping", "auto");
             SetOption("sub-auto", "no");
+            SetOption("sid", "no");
             SetOption("sub-font-size", "46");
             SetOption("osd-font-size", "26");
             SetOption("osd-duration", "1600");
@@ -222,6 +223,7 @@ internal sealed class MpvPlayer : IDisposable
             }
 
             SetPropertyStringLocked("start", startTime > 0.2 ? startTime.ToString("0.###", CultureInfo.InvariantCulture) : "none");
+            SetPropertyStringLocked("sid", "no");
             SetPropertyFlagLocked("pause", false);
             if (speed is > 0.2 and <= 4.0)
                 SetPropertyDoubleLocked("speed", speed.Value);
@@ -412,7 +414,7 @@ internal sealed class MpvPlayer : IDisposable
             CommandAsyncLocked(
                 "sub-add",
                 url,
-                select ? "select" : "auto",
+                select ? "select" : "cached",
                 string.IsNullOrWhiteSpace(title) ? "外挂字幕" : title,
                 string.IsNullOrWhiteSpace(language) ? "" : language);
         }

@@ -932,7 +932,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         {
             if (_activePlay.SubtitleOrdinal is >= 0)
                 _mpv.SetSubtitleTrack((_activePlay.SubtitleOrdinal.Value + 1).ToString());
-            else if (_activePlay.SubtitleOrdinal == -1)
+            else
                 _mpv.SetSubtitleTrack("no");
         }
     }
