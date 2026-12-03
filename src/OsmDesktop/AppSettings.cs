@@ -12,6 +12,9 @@ internal sealed class AppSettings
     public int FloatingX { get; set; } = -1;
     public int FloatingY { get; set; } = -1;
     public bool AllowInsecureTls { get; set; } = true;
+    public bool AutoCheckUpdates { get; set; } = true;
+    public string GitHubRepo { get; set; } = "hbq0405/OSM-Player";
+    public string UpdateMirrorPrefix { get; set; } = "";
 
     private static string SettingsPath =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OSM-Player", "settings.json");

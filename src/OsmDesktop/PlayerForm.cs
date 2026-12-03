@@ -28,6 +28,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private static readonly Color TextMuted = Color.FromArgb(158, 170, 166);
 
     private readonly AppSettings _settings;
+    private readonly OsmSessionReporter _reporter;
     private readonly Panel _headerBar;
     private readonly Label _titleLabel;
     private readonly Label _codecBadge;
@@ -69,6 +70,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     public PlayerForm(AppSettings settings)
     {
         _settings = settings;
+        _reporter = new OsmSessionReporter(settings.AllowInsecureTls);
         _pinnedTopMost = settings.PinnedTopMost;
 
         Text = "OSM 硬解浮窗";
@@ -423,7 +425,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
             _mpv!.SetVolume(vol);
         }
 
-        _mpv!.Load(command.Url!, command.Headers, command.StartTime, command.Rate);
+        _reporter.Begin(command);
+        _mpv!.Load(command.Url!, command.Headers, command.StartTime, command.Rate, command.UserAgent);
         _uiTimer.Start();
     }
 
@@ -495,6 +498,9 @@ internal sealed class PlayerForm : Form, IMessageFilter
     public void StopAndHide(bool notifyWeb)
     {
         var previousSession = _activePlay?.SessionId ?? "";
+        var pos = _mpv?.CurrentTime ?? 0;
+        var dur = (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration;
+        _reporter.Stop(pos, dur, completed: false);
         _uiTimer.Stop();
         _hideControlsTimer.Stop();
         _clickToggleTimer.Stop();
@@ -513,6 +519,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _uiTimer.Stop();
         _hideControlsTimer.Stop();
         _clickToggleTimer.Stop();
+        _reporter.Stop(_mpv?.CurrentTime ?? 0, (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration, completed: false);
+        _reporter.Dispose();
         _mpv?.Dispose();
         _mpv = null;
     }
@@ -560,6 +568,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     private void OnPlaybackEnded()
     {
+        var dur = (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration;
+        _reporter.Stop(dur, dur, completed: true);
         if (_activePlay != null)
             ActionRequested?.Invoke("ended", _activePlay.SessionId ?? "");
     }
@@ -583,6 +593,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         if (_lastError == null)
             ShowOverlay(_mpv.Buffering ? "正在缓冲…" : null);
 
+        _reporter.OnTick(pos, dur, _mpv.Paused);
         UpdateCodecBadge();
     }
 

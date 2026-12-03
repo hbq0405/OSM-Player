@@ -1,4 +1,5 @@
 using Microsoft.Win32;
+using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Text.Json;
 
@@ -12,9 +13,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly AppSettings _settings;
     private readonly PlayerForm _player;
     private readonly LocalApiServer _server;
+    private readonly GitHubUpdater _updater;
     private readonly NotifyIcon _trayIcon;
     private readonly Icon _icon;
     private readonly ToolStripMenuItem _autoStartItem;
+    private readonly ToolStripMenuItem _updateItem;
+    private UpdateReleaseInfo? _availableUpdate;
+    private bool _updating;
 
     public TrayApplicationContext(AppSettings settings, string? smokeMedia, string? smokeReport, BridgeMessage? initialCommand = null)
     {
@@ -25,7 +30,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _server = new LocalApiServer(_player, settings.ListenPort);
         _server.Start();
 
+        _updater = new GitHubUpdater(settings);
         _icon = BuildTrayIcon();
+
         _autoStartItem = new ToolStripMenuItem("开机自动启动")
         {
             Checked = IsAutoStartEnabled(),
@@ -33,8 +40,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
         };
         _autoStartItem.Click += (_, _) => SetAutoStart(_autoStartItem.Checked);
 
+        _updateItem = new ToolStripMenuItem("检查更新 (GitHub)");
+        _updateItem.Click += async (_, _) => await OnUpdateMenuClickAsync();
+
         var menu = new ContextMenuStrip();
-        menu.Items.Add($"OSM 浮窗挂件 (127.0.0.1:{settings.ListenPort})").Enabled = false;
+        menu.Items.Add($"OSM 浮窗挂件 v{GitHubUpdater.CurrentVersion.ToString(3)} (127.0.0.1:{settings.ListenPort})").Enabled = false;
         menu.Items.Add(new ToolStripSeparator());
 
         var snapItem = new ToolStripMenuItem("重置到右下角");
@@ -46,6 +56,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add(stopItem);
 
         menu.Items.Add(_autoStartItem);
+        menu.Items.Add(_updateItem);
+
+        var manualItem = new ToolStripMenuItem("打开发布页（手动下载）");
+        manualItem.Click += (_, _) => OpenUrl(_updater.ReleasesPageUrl);
+        menu.Items.Add(manualItem);
+
         menu.Items.Add(new ToolStripSeparator());
 
         var exitItem = new ToolStripMenuItem("退出");
@@ -68,10 +84,67 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             _ = RunSmokeAsync(smokeMedia, smokeReport);
         }
-        else if (initialCommand != null && !string.IsNullOrWhiteSpace(initialCommand.Url))
+        else
         {
-            _player.Play(initialCommand);
+            if (initialCommand != null && !string.IsNullOrWhiteSpace(initialCommand.Url))
+                _player.Play(initialCommand);
+
+            if (settings.AutoCheckUpdates)
+                _ = CheckUpdateSilentlyAsync();
         }
+    }
+
+    private async Task CheckUpdateSilentlyAsync()
+    {
+        await Task.Delay(3000);
+        var release = await _updater.CheckForUpdateAsync();
+        if (release == null || _player.IsDisposed) return;
+        _availableUpdate = release;
+        _player.BeginInvoke(() =>
+        {
+            _updateItem.Text = $"发现新版本 {release.TagName} · 点击自动更新";
+            _trayIcon.ShowBalloonTip(4000, "OSM 浮窗挂件有新版本", $"发现 {release.TagName}，右键托盘图标可一键更新并重启。", ToolTipIcon.Info);
+        });
+    }
+
+    private async Task OnUpdateMenuClickAsync()
+    {
+        if (_updating) return;
+        _updating = true;
+        try
+        {
+            var release = _availableUpdate;
+            if (release == null)
+            {
+                _updateItem.Text = "正在检查更新…";
+                release = await _updater.CheckForUpdateAsync();
+                if (release == null)
+                {
+                    _updateItem.Text = "检查更新 (GitHub)";
+                    _trayIcon.ShowBalloonTip(3000, "OSM 浮窗挂件", "当前已是最新版本，或暂时无法连接 GitHub（支持从发布页手动安装）。", ToolTipIcon.Info);
+                    return;
+                }
+                _availableUpdate = release;
+            }
+
+            _updateItem.Text = $"正在下载 {release.TagName}…";
+            await _updater.DownloadAndApplyUpdateAsync(release);
+            ExitThread();
+        }
+        catch (Exception ex)
+        {
+            _updateItem.Text = "检查更新 (GitHub)";
+            _trayIcon.ShowBalloonTip(4000, "自动更新失败", $"{ex.Message} 可点击「打开发布页」手动更新。", ToolTipIcon.Warning);
+        }
+        finally
+        {
+            _updating = false;
+        }
+    }
+
+    private static void OpenUrl(string url)
+    {
+        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
     }
 
     private async Task RunSmokeAsync(string mediaPath, string? reportPath)
@@ -80,7 +153,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var fullPath = Path.GetFullPath(mediaPath);
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_settings.ListenPort}/") };
 
-        // 1. Verify CORS / PNA preflight + /health endpoint like Chrome does.
         using var preflightReq = new HttpRequestMessage(HttpMethod.Options, "/play");
         preflightReq.Headers.Add("Origin", "https://osm.example.com");
         preflightReq.Headers.Add("Access-Control-Request-Private-Network", "true");
@@ -91,7 +163,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var healthJson = await http.GetStringAsync("/health");
         var healthOk = healthJson.Contains("\"libmpv\"", StringComparison.Ordinal);
 
-        // 2. Trigger playback via HTTP POST /play just like the browser!
         var playBody = JsonSerializer.Serialize(new BridgeMessage
         {
             Type = "play",
@@ -144,7 +215,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
             }
         }
 
-        // 3. Stop via HTTP POST /command.
         using var stopRes = await http.PostAsync("/command",
             new StringContent("{\"type\":\"stop\",\"sessionId\":\"smoke-http-1\"}", System.Text.Encoding.UTF8, "application/json"));
         var stopOk = stopRes.IsSuccessStatusCode && !_player.Visible;
@@ -224,6 +294,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
+        _updater.Dispose();
         _server.Dispose();
         _player.Shutdown();
         _player.Dispose();

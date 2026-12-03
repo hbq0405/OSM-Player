@@ -36,6 +36,8 @@ internal sealed class MpvPlayer : IDisposable
     private bool _eofFiredForCurrentFile;
     private long _fileGeneration;
 
+    private const string DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
     private static readonly string? LogPath = Environment.GetEnvironmentVariable("OSM_DESKTOP_LOG");
     private static void Log(string msg)
     {
@@ -78,7 +80,7 @@ internal sealed class MpvPlayer : IDisposable
         SetOption("tls-verify", allowInsecureTls ? "no" : "yes");
         SetOption("volume", Math.Clamp(initialVolume, 0, 150).ToString("0", CultureInfo.InvariantCulture));
         SetOption("volume-max", "150");
-        SetOption("user-agent", "OSM-Desktop/0.1 (Windows; libmpv)");
+        SetOption("user-agent", DefaultUserAgent);
 
         Log("calling mpv_initialize");
         var init = MpvInterop.mpv_initialize(_handle);
@@ -130,7 +132,7 @@ internal sealed class MpvPlayer : IDisposable
         MpvInterop.mpv_observe_property(_handle, 0, MpvInterop.ToUtf8Null(name), format);
     }
 
-    public void Load(string url, Dictionary<string, string>? headers = null, double startTime = 0, double? speed = null)
+    public void Load(string url, Dictionary<string, string>? headers = null, double startTime = 0, double? speed = null, string? userAgent = null)
     {
         lock (_lock)
         {
@@ -147,6 +149,8 @@ internal sealed class MpvPlayer : IDisposable
             VideoWidth = 0;
             VideoHeight = 0;
             AudioChannels = 0;
+
+            SetPropertyStringLocked("user-agent", string.IsNullOrWhiteSpace(userAgent) ? DefaultUserAgent : userAgent.Trim());
 
             if (headers is { Count: > 0 })
             {

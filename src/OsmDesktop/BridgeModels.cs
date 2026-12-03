@@ -13,6 +13,18 @@ internal sealed class BridgeMessage
     [JsonPropertyName("itemId")]
     public string? ItemId { get; set; }
 
+    [JsonPropertyName("mediaSourceId")]
+    public string? MediaSourceId { get; set; }
+
+    [JsonPropertyName("apiOrigin")]
+    public string? ApiOrigin { get; set; }
+
+    [JsonPropertyName("directReport")]
+    public bool DirectReport { get; set; }
+
+    [JsonPropertyName("userAgent")]
+    public string? UserAgent { get; set; }
+
     [JsonPropertyName("title")]
     public string? Title { get; set; }
 
@@ -42,6 +54,12 @@ internal sealed class BridgeMessage
 
     [JsonPropertyName("position")]
     public double? Position { get; set; }
+
+    [JsonPropertyName("audioStreamIndex")]
+    public int? AudioStreamIndex { get; set; }
+
+    [JsonPropertyName("subtitleStreamIndex")]
+    public int? SubtitleStreamIndex { get; set; }
 
     [JsonPropertyName("audioOrdinal")]
     public int? AudioOrdinal { get; set; }
