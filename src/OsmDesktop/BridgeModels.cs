@@ -49,6 +49,18 @@ internal sealed class BridgeMessage
     [JsonPropertyName("duration")]
     public double Duration { get; set; }
 
+    [JsonPropertyName("accentColor")]
+    public string? AccentColor { get; set; }
+
+    [JsonPropertyName("skipMode")]
+    public int? SkipMode { get; set; }
+
+    [JsonPropertyName("chapters")]
+    public List<ChapterRegion>? Chapters { get; set; }
+
+    [JsonPropertyName("danmakuAvailable")]
+    public bool? DanmakuAvailable { get; set; }
+
     [JsonPropertyName("volume")]
     public double? Volume { get; set; }
 
@@ -87,6 +99,21 @@ internal sealed class BridgeMessage
 
     [JsonPropertyName("serverUrl")]
     public string? ServerUrl { get; set; }
+}
+
+internal sealed class ChapterRegion
+{
+    [JsonPropertyName("type")]
+    public string Type { get; set; } = "";
+
+    [JsonPropertyName("label")]
+    public string Label { get; set; } = "";
+
+    [JsonPropertyName("start")]
+    public double Start { get; set; }
+
+    [JsonPropertyName("end")]
+    public double End { get; set; }
 }
 
 internal sealed class ExternalSubtitleItem
@@ -165,6 +192,18 @@ internal sealed class PlayerSnapshot
 
     [JsonPropertyName("duration")]
     public double Duration { get; set; }
+
+    [JsonPropertyName("accentColor")]
+    public string? AccentColor { get; set; }
+
+    [JsonPropertyName("skipMode")]
+    public int? SkipMode { get; set; }
+
+    [JsonPropertyName("chapters")]
+    public List<ChapterRegion>? Chapters { get; set; }
+
+    [JsonPropertyName("danmakuAvailable")]
+    public bool? DanmakuAvailable { get; set; }
 
     [JsonPropertyName("paused")]
     public bool Paused { get; set; }

@@ -368,6 +368,30 @@ internal sealed class MpvPlayer : IDisposable
         }
     }
 
+    public void SetOsdOverlay(int id, string assEvents, int resX = 1280, int resY = 720)
+    {
+        lock (_lock)
+        {
+            if (_handle == 0 || _disposing) return;
+            CommandAsyncLocked(
+                "osd-overlay",
+                id.ToString(CultureInfo.InvariantCulture),
+                "ass-events",
+                assEvents,
+                resX.ToString(CultureInfo.InvariantCulture),
+                resY.ToString(CultureInfo.InvariantCulture));
+        }
+    }
+
+    public void ClearOsdOverlay(int id)
+    {
+        lock (_lock)
+        {
+            if (_handle == 0 || _disposing) return;
+            CommandAsyncLocked("osd-overlay", id.ToString(CultureInfo.InvariantCulture), "none", "");
+        }
+    }
+
     public void RefreshTracks()
     {
         string? raw;

@@ -22,13 +22,16 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     private readonly AppSettings _settings;
     private readonly OsmSessionReporter _reporter;
+    private readonly DanmakuOverlayController _danmaku;
     private readonly Panel _videoHost;
     private readonly Panel _miniBar;
     private readonly MediaScrubberControl _miniScrubber;
     private readonly Label _miniTitle;
+    private readonly Button _miniSkipButton;
     private readonly Button _miniPrevButton;
     private readonly Button _miniPlayButton;
     private readonly Button _miniNextButton;
+    private readonly Button _miniDanmakuButton;
     private readonly Button _miniMuteButton;
     private readonly Button _miniRotateButton;
     private readonly Button _miniMoreButton;
@@ -43,6 +46,9 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     private MpvPlayer? _mpv;
     private BridgeMessage? _activePlay;
+    private List<ChapterRegion> _chapters = new();
+    private int _skipMode;
+    private bool _introAutoSkipped;
     private bool _isFullscreen;
     private bool _pinnedTopMost;
     private bool _showDetails;
@@ -68,7 +74,9 @@ internal sealed class PlayerForm : Form, IMessageFilter
     public PlayerForm(AppSettings settings)
     {
         _settings = settings;
+        PlayerTheme.SetAccentHex(settings.AccentColor);
         _reporter = new OsmSessionReporter(settings.AllowInsecureTls);
+        _danmaku = new DanmakuOverlayController(settings);
         _pinnedTopMost = settings.PinnedTopMost;
 
         Text = "OSM 硬解浮窗";
@@ -79,8 +87,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
         ForeColor = PlayerTheme.TextPrimary;
         DoubleBuffered = true;
         KeyPreview = true;
-        MinimumSize = new Size(340, 210);
-        Size = new Size(Math.Clamp(settings.FloatingWidth, 340, 1280), Math.Clamp(settings.FloatingHeight, 210, 800));
+        MinimumSize = new Size(360, 224);
+        Size = new Size(Math.Clamp(settings.FloatingWidth, 360, 1280), Math.Clamp(settings.FloatingHeight, 224, 800));
         Padding = Padding.Empty;
 
         _videoHost = new Panel
@@ -100,11 +108,11 @@ internal sealed class PlayerForm : Form, IMessageFilter
         };
         _videoHost.Controls.Add(_statusOverlay);
 
-        // Frameless mini bottom bar matching OSM Web .web-mini-controls
+        // Frameless mini bottom bar matching OSM Web .web-mini-controls + chapter tags
         _miniBar = new Panel
         {
             Dock = DockStyle.Bottom,
-            Height = 52,
+            Height = 64,
             BackColor = PlayerTheme.Surface,
             Padding = new Padding(10, 2, 6, 4)
         };
@@ -112,7 +120,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _miniScrubber = new MediaScrubberControl
         {
             Dock = DockStyle.Top,
-            Height = 14
+            Height = 26,
+            ShowChapterLabels = true
         };
         _miniScrubber.SeekRequested += seconds => _mpv?.SeekAbsolute(seconds);
 
@@ -131,33 +140,47 @@ internal sealed class PlayerForm : Form, IMessageFilter
             Padding = new Padding(0, 2, 0, 0)
         };
 
-        _miniPrevButton = PlayerTheme.MakeButton("⏮", "上一集", 28, 30, 9.5f);
+        _miniSkipButton = PlayerTheme.MakeButton("跳过片头", "跳过当前片头/片尾", 0, 26, 8f, true, "Segoe UI");
+        _miniSkipButton.BackColor = PlayerTheme.Accent;
+        _miniSkipButton.ForeColor = Color.White;
+        _miniSkipButton.Margin = new Padding(2, 2, 4, 0);
+        _miniSkipButton.Visible = false;
+        _miniSkipButton.Click += (_, _) => SkipActiveChapter();
+
+        _miniPrevButton = PlayerTheme.MakeButton("⏮", "上一集", 26, 30, 9.5f);
         _miniPrevButton.Click += (_, _) => ActionRequested?.Invoke("prev", _activePlay?.SessionId ?? "");
 
-        _miniPlayButton = PlayerTheme.MakeButton("⏸", "播放 / 暂停 (Space)", 30, 30, 10.5f);
+        _miniPlayButton = PlayerTheme.MakeButton("⏸", "播放 / 暂停 (Space)", 28, 30, 10.5f);
         _miniPlayButton.Click += (_, _) => _mpv?.TogglePause();
 
-        _miniNextButton = PlayerTheme.MakeButton("⏭", "下一集", 28, 30, 9.5f);
+        _miniNextButton = PlayerTheme.MakeButton("⏭", "下一集", 26, 30, 9.5f);
         _miniNextButton.Click += (_, _) => ActionRequested?.Invoke("next", _activePlay?.SessionId ?? "");
 
-        _miniMuteButton = PlayerTheme.MakeButton("🔊", "静音 (M) · 滚轮调音量", 28, 30, 9.5f);
+        _miniDanmakuButton = PlayerTheme.MakeButton("弹", "左键开/关弹幕 (D) · 右键设置", 26, 30, 9f, true, "Segoe UI");
+        _miniDanmakuButton.MouseUp += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Right) ShowDanmakuMenu(_miniDanmakuButton);
+            else if (e.Button == MouseButtons.Left) ToggleDanmaku();
+        };
+
+        _miniMuteButton = PlayerTheme.MakeButton("🔊", "静音 (M) · 滚轮调音量", 26, 30, 9.5f);
         _miniMuteButton.Click += (_, _) => _mpv?.ToggleMute();
 
-        _miniRotateButton = PlayerTheme.MakeButton("↻", "顺时针旋转 90° (R)", 28, 30, 10.5f);
+        _miniRotateButton = PlayerTheme.MakeButton("↻", "顺时针旋转 90° (R)", 26, 30, 10.5f);
         _miniRotateButton.Click += (_, _) => _mpv?.Rotate90();
 
-        _miniMoreButton = PlayerTheme.MakeButton("⋯", "音轨 / 字幕 / 倍速 / 置顶 / 详情", 28, 30, 11f);
+        _miniMoreButton = PlayerTheme.MakeButton("⋯", "音轨 / 字幕 / 弹幕 / 倍速 / 置顶 / 详情", 26, 30, 11f);
         _miniMoreButton.Click += (_, _) => ShowUnifiedMoreMenu(_miniMoreButton);
 
-        _miniFullscreenButton = PlayerTheme.MakeButton("⛶", "真全屏 (F / 双击画面)", 28, 30, 10f);
+        _miniFullscreenButton = PlayerTheme.MakeButton("⛶", "真全屏 (F / 双击画面)", 26, 30, 10f);
         _miniFullscreenButton.Click += (_, _) => SetFullscreen(true);
 
-        _miniCloseButton = PlayerTheme.MakeButton("×", "关闭浮窗播放", 28, 30, 11.5f);
+        _miniCloseButton = PlayerTheme.MakeButton("×", "关闭浮窗播放", 26, 30, 11.5f);
         _miniCloseButton.Click += (_, _) => StopAndHide(notifyWeb: true);
 
         miniButtons.Controls.AddRange([
-            _miniPrevButton, _miniPlayButton, _miniNextButton,
-            _miniMuteButton, _miniRotateButton, _miniMoreButton,
+            _miniSkipButton, _miniPrevButton, _miniPlayButton, _miniNextButton,
+            _miniDanmakuButton, _miniMuteButton, _miniRotateButton, _miniMoreButton,
             _miniFullscreenButton, _miniCloseButton
         ]);
 
@@ -191,11 +214,13 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _hud.SeekAbsoluteRequested += sec => _mpv?.SeekAbsolute(sec);
         _hud.MuteToggled += () => _mpv?.ToggleMute();
         _hud.VolumeRequested += SetVolume;
+        _hud.DanmakuMenuRequested += ShowDanmakuMenu;
         _hud.AudioMenuRequested += ShowAudioMenu;
         _hud.SubtitleMenuRequested += ShowSubtitleMenu;
         _hud.SpeedMenuRequested += ShowSpeedMenu;
         _hud.RotateClicked += () => _mpv?.Rotate90();
         _hud.DetailsToggled += ToggleDetails;
+        _hud.SkipClicked += SkipActiveChapter;
         _hud.ExitFullscreenClicked += () => SetFullscreen(false);
         _hud.UserActivity += WakeFullscreenHud;
 
@@ -221,6 +246,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             _mpv?.TogglePause();
         };
 
+        UpdateDanmakuButtonVisual();
         PositionFloatingWindow(resetCorner: false);
         Application.AddMessageFilter(this);
     }
@@ -313,6 +339,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
             case Keys.M:
                 e.Handled = true;
                 _mpv?.ToggleMute();
+                break;
+            case Keys.D:
+                e.Handled = true;
+                ToggleDanmaku();
                 break;
             case Keys.R:
                 e.Handled = true;
@@ -416,6 +446,14 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _activePlay = command;
         _lastError = null;
         _fallbackDuration = command.Duration;
+        _skipMode = command.SkipMode ?? 0;
+        _introAutoSkipped = false;
+        _chapters = command.Chapters?.Where(c => c.End > c.Start).ToList() ?? new List<ChapterRegion>();
+        _miniScrubber.SetChapters(_chapters);
+        _hud.SetChapters(_chapters);
+
+        ApplyAccentColor(command.AccentColor);
+
         var titleText = string.IsNullOrWhiteSpace(command.Title) ? "OSM 硬解浮窗" : command.Title;
         _miniTitle.Text = titleText;
         Text = titleText;
@@ -448,6 +486,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
         _reporter.Begin(command);
         _mpv!.Load(command.Url!, command.Headers, command.StartTime, command.Rate, command.UserAgent);
+        _danmaku.Attach(_mpv!, command);
+        UpdateDanmakuButtonVisual();
         _uiTimer.Start();
     }
 
@@ -483,6 +523,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
                     _miniTitle.Text = command.Title;
                     Text = command.Title;
                 }
+                if (!string.IsNullOrWhiteSpace(command.AccentColor))
+                    ApplyAccentColor(command.AccentColor);
                 _miniPrevButton.Visible = command.HasPrev;
                 _miniNextButton.Visible = command.HasNext;
                 break;
@@ -526,6 +568,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         var pos = _mpv?.CurrentTime ?? 0;
         var dur = (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration;
         _reporter.Stop(pos, dur, completed: false);
+        _danmaku.Reset();
         _uiTimer.Stop();
         _hideHudTimer.Stop();
         _clickToggleTimer.Stop();
@@ -547,6 +590,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _uiTimer.Stop();
         _hideHudTimer.Stop();
         _clickToggleTimer.Stop();
+        _danmaku.Dispose();
         _reporter.Stop(_mpv?.CurrentTime ?? 0, (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration, completed: false);
         _reporter.Dispose();
         _hud.Dispose();
@@ -592,6 +636,55 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 _detailsForm.UpdateDetails(_mpv, Bounds);
         }
         RefreshUiTick();
+    }
+
+    private void ApplyAccentColor(string? hex)
+    {
+        if (string.IsNullOrWhiteSpace(hex)) return;
+        if (PlayerTheme.SetAccentHex(hex))
+        {
+            _settings.AccentColor = hex.Trim();
+            _settings.Save();
+        }
+        _miniSkipButton.BackColor = PlayerTheme.Accent;
+        _miniScrubber.Invalidate();
+        _hud.RefreshAccent();
+        UpdateDanmakuButtonVisual();
+    }
+
+    private void ToggleDanmaku()
+    {
+        _danmaku.SetEnabled(!_danmaku.Enabled);
+        UpdateDanmakuButtonVisual();
+    }
+
+    private void UpdateDanmakuButtonVisual()
+    {
+        _miniDanmakuButton.ForeColor = _danmaku.Enabled ? PlayerTheme.Accent : PlayerTheme.TextMuted;
+    }
+
+    private ChapterRegion? ActiveChapterAt(double position, double duration)
+    {
+        if (duration <= 0 || _chapters.Count == 0) return null;
+        return _chapters.FirstOrDefault(c => position >= c.Start && position < c.End);
+    }
+
+    private void SkipActiveChapter()
+    {
+        if (_mpv == null) return;
+        var dur = _mpv.Duration > 0 ? _mpv.Duration : _fallbackDuration;
+        var chap = ActiveChapterAt(_mpv.CurrentTime, dur);
+        if (chap == null) return;
+        if (chap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase) && chap.End < dur)
+        {
+            _mpv.SeekAbsolute(chap.End);
+            _mpv.ShowOsd("已跳过片头");
+        }
+        else
+        {
+            _mpv.ShowOsd("已跳过片尾");
+            OnPlaybackEnded();
+        }
     }
 
     private void WakeFullscreenHud()
@@ -684,6 +777,30 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _miniScrubber.SetProgress(pos, dur);
         _miniPlayButton.Text = _mpv.Paused ? "▶" : "⏸";
         _miniMuteButton.Text = _mpv.Muted || _mpv.Volume <= 0 ? "🔇" : "🔊";
+        UpdateDanmakuButtonVisual();
+
+        var activeChap = ActiveChapterAt(pos, dur);
+        string? skipLabel = null;
+        if (activeChap != null)
+        {
+            if (_skipMode == 1 && !_introAutoSkipped && activeChap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase) && activeChap.End < dur)
+            {
+                _introAutoSkipped = true;
+                _mpv.SeekAbsolute(activeChap.End);
+                _mpv.ShowOsd("已自动跳过片头");
+            }
+            else if (_skipMode == 0)
+            {
+                skipLabel = activeChap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase) ? "跳过片头" : "跳过片尾";
+            }
+        }
+
+        _miniSkipButton.Visible = !string.IsNullOrEmpty(skipLabel);
+        if (!string.IsNullOrEmpty(skipLabel))
+        {
+            _miniSkipButton.Text = skipLabel;
+            _miniSkipButton.BackColor = PlayerTheme.Accent;
+        }
 
         if (_lastError == null)
             ShowOverlay(_mpv.Buffering ? "正在缓冲…" : null);
@@ -700,6 +817,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 _mpv.Volume,
                 _mpv.Speed,
                 _mpv.Rotation,
+                _danmaku.Enabled,
+                skipLabel,
                 _miniPrevButton.Visible,
                 _miniNextButton.Visible);
         }
@@ -820,6 +939,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
         menu.Items.Add(badgeItem);
         menu.Items.Add(new ToolStripSeparator());
 
+        var danmakuSub = new ToolStripMenuItem(_danmaku.Enabled ? "弹幕 (开)" : "弹幕 (关)");
+        PopulateDanmakuItems(danmakuSub.DropDownItems);
+        menu.Items.Add(danmakuSub);
+
         var audioSub = new ToolStripMenuItem("音轨");
         PopulateAudioItems(audioSub.DropDownItems);
         menu.Items.Add(audioSub);
@@ -847,6 +970,75 @@ internal sealed class PlayerForm : Form, IMessageFilter
         menu.Items.Add(snapItem);
 
         ShowPopupAbove(menu, anchor);
+    }
+
+    private void ShowDanmakuMenu(Control anchor)
+    {
+        var menu = PlayerTheme.CreateDarkMenu();
+        PopulateDanmakuItems(menu.Items);
+        ShowPopupAbove(menu, anchor);
+    }
+
+    private void PopulateDanmakuItems(ToolStripItemCollection items)
+    {
+        var toggle = new ToolStripMenuItem("开启弹幕 (D)") { Checked = _danmaku.Enabled };
+        toggle.Click += (_, _) => ToggleDanmaku();
+        items.Add(toggle);
+
+        var theme = new ToolStripMenuItem("弹幕跟随主题色") { Checked = _settings.DanmakuThemeColor };
+        theme.Click += (_, _) =>
+        {
+            _settings.DanmakuThemeColor = !_settings.DanmakuThemeColor;
+            _settings.Save();
+            _danmaku.InvalidateLayout();
+        };
+        items.Add(theme);
+        items.Add(new ToolStripSeparator());
+
+        var rowsMenu = new ToolStripMenuItem($"显示行数 ({_settings.DanmakuRows})");
+        foreach (var r in new[] { 4, 6, 8, 10, 12, 16 })
+        {
+            var item = new ToolStripMenuItem($"{r} 行") { Checked = _settings.DanmakuRows == r };
+            item.Click += (_, _) => { _settings.DanmakuRows = r; _settings.Save(); _danmaku.InvalidateLayout(); };
+            rowsMenu.DropDownItems.Add(item);
+        }
+        items.Add(rowsMenu);
+
+        var densityMenu = new ToolStripMenuItem($"弹幕密度 ({_settings.DanmakuDensity}%)");
+        foreach (var d in new[] { 30, 50, 75, 100 })
+        {
+            var item = new ToolStripMenuItem($"{d}%") { Checked = _settings.DanmakuDensity == d };
+            item.Click += (_, _) => { _settings.DanmakuDensity = d; _settings.Save(); _danmaku.InvalidateLayout(); };
+            densityMenu.DropDownItems.Add(item);
+        }
+        items.Add(densityMenu);
+
+        var fontMenu = new ToolStripMenuItem($"弹幕字号 ({_settings.DanmakuFontSize})");
+        foreach (var fs in new[] { 18, 21, 24, 28, 32 })
+        {
+            var item = new ToolStripMenuItem($"{fs} px") { Checked = _settings.DanmakuFontSize == fs };
+            item.Click += (_, _) => { _settings.DanmakuFontSize = fs; _settings.Save(); _danmaku.InvalidateLayout(); };
+            fontMenu.DropDownItems.Add(item);
+        }
+        items.Add(fontMenu);
+
+        var opacityMenu = new ToolStripMenuItem($"不透明度 ({_settings.DanmakuOpacity}%)");
+        foreach (var op in new[] { 50, 70, 85, 100 })
+        {
+            var item = new ToolStripMenuItem($"{op}%") { Checked = _settings.DanmakuOpacity == op };
+            item.Click += (_, _) => { _settings.DanmakuOpacity = op; _settings.Save(); };
+            opacityMenu.DropDownItems.Add(item);
+        }
+        items.Add(opacityMenu);
+
+        var speedMenu = new ToolStripMenuItem($"弹幕速度 ({_settings.DanmakuSpeed:0.##}×)");
+        foreach (var sp in new[] { 0.75, 1.0, 1.25, 1.5 })
+        {
+            var item = new ToolStripMenuItem($"{sp:0.##}×") { Checked = Math.Abs(_settings.DanmakuSpeed - sp) < 0.01 };
+            item.Click += (_, _) => { _settings.DanmakuSpeed = sp; _settings.Save(); _danmaku.InvalidateLayout(); };
+            speedMenu.DropDownItems.Add(item);
+        }
+        items.Add(speedMenu);
     }
 
     private void ShowAudioMenu(Control anchor)

@@ -1,4 +1,5 @@
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.Runtime.InteropServices;
 
 namespace OsmDesktop;
@@ -22,7 +23,7 @@ internal static class Win32WindowEffects
         {
             var pref = rounded ? DwmwcpRound : DwmwcpDoNotRound;
             DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref pref, sizeof(int));
-            var border = rounded ? 0x003A3D34 : 0xFFFFFFFE; // subtle dark border in mini, none in fullscreen
+            var border = rounded ? 0x003A3D34 : 0xFFFFFFFE;
             DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref border, sizeof(int));
         }
         catch { }
@@ -62,22 +63,36 @@ internal static class PlayerTheme
     public static readonly Color SurfaceElevated = Color.FromArgb(30, 35, 34);
     public static readonly Color Hover = Color.FromArgb(46, 55, 52);
     public static readonly Color Border = Color.FromArgb(50, 60, 56);
-    public static readonly Color Accent = Color.FromArgb(24, 160, 88);
+    public static readonly Color IntroRegion = Color.FromArgb(215, 242, 193, 78);
+    public static readonly Color CreditsRegion = Color.FromArgb(215, 118, 169, 250);
     public static readonly Color TextPrimary = Color.FromArgb(242, 245, 244);
     public static readonly Color TextMuted = Color.FromArgb(164, 176, 172);
 
-    public static ContextMenuStrip CreateDarkMenu()
+    public static Color Accent { get; private set; } = Color.FromArgb(8, 127, 112);
+
+    public static bool SetAccentHex(string? hex)
     {
-        var menu = new ContextMenuStrip
-        {
-            BackColor = SurfaceElevated,
-            ForeColor = TextPrimary,
-            ShowImageMargin = true,
-            Renderer = new DarkMenuRenderer(),
-            Font = new Font("Segoe UI", 9f)
-        };
-        return menu;
+        if (string.IsNullOrWhiteSpace(hex)) return false;
+        var clean = hex.Trim().TrimStart('#');
+        if (clean.Length == 3)
+            clean = $"{clean[0]}{clean[0]}{clean[1]}{clean[1]}{clean[2]}{clean[2]}";
+        if (clean.Length != 6) return false;
+        if (!int.TryParse(clean, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var rgb))
+            return false;
+        var next = Color.FromArgb((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
+        if (next == Accent) return false;
+        Accent = next;
+        return true;
     }
+
+    public static ContextMenuStrip CreateDarkMenu() => new()
+    {
+        BackColor = SurfaceElevated,
+        ForeColor = TextPrimary,
+        ShowImageMargin = true,
+        Renderer = new DarkMenuRenderer(),
+        Font = new Font("Segoe UI", 9f)
+    };
 
     public static Button MakeButton(string text, string tooltip, int width = 32, int height = 30, float fontSize = 10f, bool bold = false, string fontName = "Segoe UI Symbol")
     {
@@ -164,7 +179,11 @@ internal sealed class MediaScrubberControl : Control
     private bool _dragging;
     private bool _hovering;
     private int _hoverX;
+    private IReadOnlyList<ChapterRegion> _chapters = Array.Empty<ChapterRegion>();
+    private readonly ToolTip _tooltip = new() { InitialDelay = 50, ReshowDelay = 50 };
+    private string _lastTip = "";
 
+    public bool ShowChapterLabels { get; set; }
     public event Action<double>? SeekRequested;
 
     public MediaScrubberControl()
@@ -173,6 +192,12 @@ internal sealed class MediaScrubberControl : Control
         Cursor = Cursors.Hand;
         BackColor = PlayerTheme.Surface;
         Height = 16;
+    }
+
+    public void SetChapters(IReadOnlyList<ChapterRegion>? chapters)
+    {
+        _chapters = chapters ?? Array.Empty<ChapterRegion>();
+        Invalidate();
     }
 
     public void SetProgress(double position, double duration)
@@ -194,6 +219,8 @@ internal sealed class MediaScrubberControl : Control
     {
         base.OnMouseLeave(e);
         _hovering = false;
+        _lastTip = "";
+        _tooltip.Hide(this);
         Invalidate();
     }
 
@@ -210,7 +237,11 @@ internal sealed class MediaScrubberControl : Control
         base.OnMouseMove(e);
         _hoverX = e.X;
         if (_dragging) UpdateFromX(e.X, commit: false);
-        else if (_hovering) Invalidate();
+        else if (_hovering)
+        {
+            UpdateHoverTooltip(e.X);
+            Invalidate();
+        }
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
@@ -219,6 +250,21 @@ internal sealed class MediaScrubberControl : Control
         if (!_dragging) return;
         _dragging = false;
         UpdateFromX(e.X, commit: true);
+    }
+
+    private void UpdateHoverTooltip(int x)
+    {
+        if (_duration <= 0 || Width <= 0) return;
+        var at = Math.Clamp((double)x / Width, 0, 1) * _duration;
+        var chap = _chapters.FirstOrDefault(c => at >= c.Start && at <= c.End);
+        var tip = chap != null && !string.IsNullOrEmpty(chap.Label)
+            ? $"{chap.Label} · {PlayerTheme.FormatTime(at)}"
+            : PlayerTheme.FormatTime(at);
+        if (tip != _lastTip)
+        {
+            _lastTip = tip;
+            _tooltip.Show(tip, this, Math.Clamp(x - 24, 0, Math.Max(0, Width - 60)), -22, 1600);
+        }
     }
 
     private void UpdateFromX(int x, bool commit)
@@ -235,12 +281,43 @@ internal sealed class MediaScrubberControl : Control
         base.OnPaint(e);
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
         var trackH = _hovering || _dragging ? 5 : 4;
-        var trackY = (Height - trackH) / 2;
+        var trackY = ShowChapterLabels ? Height - trackH - 5 : (Height - trackH) / 2;
 
         using var bg = new SolidBrush(Color.FromArgb(64, 255, 255, 255));
         FillRoundedRect(e.Graphics, bg, 0, trackY, Width, trackH, trackH / 2f);
 
         if (_duration <= 0 || Width <= 0) return;
+
+        // Draw intro / credits highlight regions & marker labels
+        using var tagFont = new Font("Segoe UI", 7.5f, FontStyle.Bold);
+        foreach (var chapter in _chapters)
+        {
+            if (chapter.End <= chapter.Start || chapter.Start >= _duration) continue;
+            var startRatio = Math.Clamp(chapter.Start / _duration, 0, 1);
+            var endRatio = Math.Clamp(chapter.End / _duration, 0, 1);
+            var rx = (float)(Width * startRatio);
+            var rw = Math.Max(3f, (float)(Width * (endRatio - startRatio)));
+            var isIntro = chapter.Type.Equals("intro", StringComparison.OrdinalIgnoreCase);
+            var color = isIntro ? PlayerTheme.IntroRegion : PlayerTheme.CreditsRegion;
+
+            using var regionBrush = new SolidBrush(color);
+            FillRoundedRect(e.Graphics, regionBrush, rx, trackY, rw, trackH, trackH / 2f);
+
+            if (ShowChapterLabels && !string.IsNullOrEmpty(chapter.Label))
+            {
+                var labelText = chapter.Label;
+                var size = e.Graphics.MeasureString(labelText, tagFont);
+                var pillW = size.Width + 8;
+                var pillH = size.Height + 1;
+                var px = Math.Clamp(rx, 0, Math.Max(0, Width - pillW));
+                var py = Math.Max(0, trackY - pillH - 3);
+                using var pillBg = new SolidBrush(Color.FromArgb(215, 24, 29, 28));
+                using var pillPen = new Pen(color, 1f);
+                using var textBrush = new SolidBrush(color);
+                FillRoundedRect(e.Graphics, pillBg, px, py, pillW, pillH, 4f);
+                e.Graphics.DrawString(labelText, tagFont, textBrush, px + 4, py + 0.5f);
+            }
+        }
 
         if (_hovering && !_dragging)
         {
@@ -259,7 +336,7 @@ internal sealed class MediaScrubberControl : Control
         {
             var d = _hovering || _dragging ? 12 : 9;
             var tx = Math.Clamp(fillW - d / 2, 0, Math.Max(0, Width - d));
-            var ty = (Height - d) / 2;
+            var ty = trackY + trackH / 2 - d / 2;
             e.Graphics.FillEllipse(fg, tx, ty, d, d);
         }
     }

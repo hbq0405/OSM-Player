@@ -22,6 +22,14 @@ internal sealed class AppSettings
     public bool AutoCheckUpdates { get; set; } = true;
     public string GitHubRepo { get; set; } = "hbq0405/OSM-Player";
     public string UpdateMirrorPrefix { get; set; } = "";
+    public string AccentColor { get; set; } = "#087f70";
+    public bool DanmakuEnabled { get; set; }
+    public bool DanmakuThemeColor { get; set; }
+    public int DanmakuRows { get; set; } = 8;
+    public int DanmakuDensity { get; set; } = 100;
+    public int DanmakuFontSize { get; set; } = 24;
+    public int DanmakuOpacity { get; set; } = 85;
+    public double DanmakuSpeed { get; set; } = 1.0;
     public List<PairedServerEntry> PairedServers { get; set; } = new();
 
     private static string SettingsPath =>

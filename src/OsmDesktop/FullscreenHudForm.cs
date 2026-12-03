@@ -3,6 +3,7 @@ namespace OsmDesktop;
 internal sealed class FullscreenHudForm : Form
 {
     private readonly Label _titleLabel;
+    private readonly Button _skipButton;
     private readonly Label _codecBadge;
     private readonly Label _clockLabel;
     private readonly MediaScrubberControl _scrubber;
@@ -15,6 +16,7 @@ internal sealed class FullscreenHudForm : Form
     private readonly Button _nextButton;
     private readonly Button _muteButton;
     private readonly VolumeSliderControl _volumeSlider;
+    private readonly Button _danmakuButton;
     private readonly Button _audioButton;
     private readonly Button _subtitleButton;
     private readonly Button _speedButton;
@@ -31,11 +33,13 @@ internal sealed class FullscreenHudForm : Form
     public event Action<double>? SeekAbsoluteRequested;
     public event Action? MuteToggled;
     public event Action<double>? VolumeRequested;
+    public event Action<Control>? DanmakuMenuRequested;
     public event Action<Control>? AudioMenuRequested;
     public event Action<Control>? SubtitleMenuRequested;
     public event Action<Control>? SpeedMenuRequested;
     public event Action? RotateClicked;
     public event Action? DetailsToggled;
+    public event Action? SkipClicked;
     public event Action? ExitFullscreenClicked;
     public event Action? UserActivity;
 
@@ -48,13 +52,13 @@ internal sealed class FullscreenHudForm : Form
         ForeColor = PlayerTheme.TextPrimary;
         Opacity = 0.94;
         DoubleBuffered = true;
-        Height = 104;
+        Height = 118;
         Padding = new Padding(16, 10, 16, 10);
 
         var topRow = new Panel
         {
             Dock = DockStyle.Top,
-            Height = 24,
+            Height = 26,
             BackColor = PlayerTheme.Surface
         };
 
@@ -79,6 +83,13 @@ internal sealed class FullscreenHudForm : Form
             Text = "libmpv"
         };
 
+        _skipButton = PlayerTheme.MakeButton("跳过片头", "跳过当前片头/片尾", 0, 24, 8.5f, true, "Segoe UI");
+        _skipButton.Dock = DockStyle.Right;
+        _skipButton.BackColor = PlayerTheme.Accent;
+        _skipButton.ForeColor = Color.White;
+        _skipButton.Visible = false;
+        _skipButton.Click += (_, _) => { UserActivity?.Invoke(); SkipClicked?.Invoke(); };
+
         _titleLabel = new Label
         {
             Dock = DockStyle.Fill,
@@ -90,15 +101,16 @@ internal sealed class FullscreenHudForm : Form
         };
 
         topRow.Controls.Add(_titleLabel);
+        topRow.Controls.Add(_skipButton);
         topRow.Controls.Add(_codecBadge);
         topRow.Controls.Add(_clockLabel);
 
         var timelineRow = new Panel
         {
             Dock = DockStyle.Top,
-            Height = 24,
+            Height = 36,
             BackColor = PlayerTheme.Surface,
-            Padding = new Padding(0, 3, 0, 3)
+            Padding = new Padding(0, 2, 0, 2)
         };
 
         _currentLabel = new Label
@@ -107,7 +119,8 @@ internal sealed class FullscreenHudForm : Form
             Width = 64,
             ForeColor = PlayerTheme.TextPrimary,
             Font = new Font("Consolas", 9f),
-            TextAlign = ContentAlignment.MiddleLeft,
+            TextAlign = ContentAlignment.BottomLeft,
+            Padding = new Padding(0, 0, 0, 2),
             Text = "00:00"
         };
 
@@ -117,13 +130,15 @@ internal sealed class FullscreenHudForm : Form
             Width = 64,
             ForeColor = PlayerTheme.TextMuted,
             Font = new Font("Consolas", 9f),
-            TextAlign = ContentAlignment.MiddleRight,
+            TextAlign = ContentAlignment.BottomRight,
+            Padding = new Padding(0, 0, 0, 2),
             Text = "00:00"
         };
 
         _scrubber = new MediaScrubberControl
         {
-            Dock = DockStyle.Fill
+            Dock = DockStyle.Fill,
+            ShowChapterLabels = true
         };
         _scrubber.SeekRequested += sec => { UserActivity?.Invoke(); SeekAbsoluteRequested?.Invoke(sec); };
 
@@ -177,6 +192,9 @@ internal sealed class FullscreenHudForm : Form
             BackColor = PlayerTheme.Surface
         };
 
+        _danmakuButton = PlayerTheme.MakeButton("弹幕", "弹幕开关与设置 (D)", 0, 30, 9f, true, "Segoe UI");
+        _danmakuButton.Click += (_, _) => { UserActivity?.Invoke(); DanmakuMenuRequested?.Invoke(_danmakuButton); };
+
         _audioButton = PlayerTheme.MakeButton("音轨", "选择音轨", 0, 30, 9f, true, "Segoe UI");
         _audioButton.Click += (_, _) => { UserActivity?.Invoke(); AudioMenuRequested?.Invoke(_audioButton); };
 
@@ -196,7 +214,7 @@ internal sealed class FullscreenHudForm : Form
         _exitFullscreenButton.ForeColor = PlayerTheme.Accent;
         _exitFullscreenButton.Click += (_, _) => ExitFullscreenClicked?.Invoke();
 
-        rightFlow.Controls.AddRange([_audioButton, _subtitleButton, _speedButton, _rotateButton, _detailsButton, _exitFullscreenButton]);
+        rightFlow.Controls.AddRange([_danmakuButton, _audioButton, _subtitleButton, _speedButton, _rotateButton, _detailsButton, _exitFullscreenButton]);
 
         buttonRow.Controls.Add(leftFlow);
         buttonRow.Controls.Add(rightFlow);
@@ -213,7 +231,7 @@ internal sealed class FullscreenHudForm : Form
         get
         {
             var cp = base.CreateParams;
-            cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE so HUD doesn't steal keyboard focus from fullscreen video
+            cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
             return cp;
         }
     }
@@ -224,9 +242,20 @@ internal sealed class FullscreenHudForm : Form
         Win32WindowEffects.SetRoundedCorners(Handle, true);
     }
 
+    public void SetChapters(IReadOnlyList<ChapterRegion>? chapters) => _scrubber.SetChapters(chapters);
+
+    public void RefreshAccent()
+    {
+        _codecBadge.ForeColor = PlayerTheme.Accent;
+        _exitFullscreenButton.ForeColor = PlayerTheme.Accent;
+        _skipButton.BackColor = PlayerTheme.Accent;
+        _scrubber.Invalidate();
+        _volumeSlider.Invalidate();
+    }
+
     public void PositionOnScreen(Rectangle screenBounds)
     {
-        var w = Math.Min(1120, Math.Max(640, screenBounds.Width - 64));
+        var w = Math.Min(1160, Math.Max(680, screenBounds.Width - 64));
         var x = screenBounds.Left + (screenBounds.Width - w) / 2;
         var y = screenBounds.Bottom - Height - 22;
         Bounds = new Rectangle(x, y, w, Height);
@@ -242,6 +271,8 @@ internal sealed class FullscreenHudForm : Form
         double volume,
         double speed,
         int rotation,
+        bool danmakuEnabled,
+        string? skipLabel,
         bool hasPrev,
         bool hasNext)
     {
@@ -256,6 +287,14 @@ internal sealed class FullscreenHudForm : Form
         _volumeSlider.SetVolume(muted ? 0 : volume);
         _speedButton.Text = $"{speed:0.##}×";
         _rotateButton.Text = rotation > 0 ? $"↻ {rotation}°" : "↻ 旋转";
+        _danmakuButton.ForeColor = danmakuEnabled ? PlayerTheme.Accent : PlayerTheme.TextPrimary;
+        _danmakuButton.Text = danmakuEnabled ? "弹幕·开" : "弹幕";
+        _skipButton.Visible = !string.IsNullOrEmpty(skipLabel);
+        if (!string.IsNullOrEmpty(skipLabel))
+        {
+            _skipButton.Text = skipLabel;
+            _skipButton.BackColor = PlayerTheme.Accent;
+        }
         _prevButton.Visible = hasPrev;
         _nextButton.Visible = hasNext;
     }
@@ -292,7 +331,7 @@ internal sealed class PlaybackDetailsForm : Form
         get
         {
             var cp = base.CreateParams;
-            cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
+            cp.ExStyle |= 0x08000000;
             return cp;
         }
     }
