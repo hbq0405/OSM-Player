@@ -1318,6 +1318,18 @@ internal sealed class PlayerForm : Form, IMessageFilter
     {
         var active = _activePlay;
         if (active == null) return;
+        var duration = Math.Max(_fallbackDuration, _mpv?.Duration ?? 0);
+        var position = _mpv?.CurrentTime ?? 0;
+        // libavformat can signal EOF after exhausting network retries. A short
+        // response must not mark the item watched or advance the queue.
+        if (!fromOutroSkip && _blurayDisc == null && !_blurayLoading && !IsBlurayIsoCommand(active) &&
+            Uri.TryCreate(active.Url, UriKind.Absolute, out var address) &&
+            address.Scheme is "http" or "https" && duration > 0 &&
+            position + Math.Clamp(duration * 0.01, 5, 30) < duration)
+        {
+            OnPlaybackError("播放连接提前中断，请重新播放");
+            return;
+        }
         var sessionId = active.SessionId ?? "";
         if (!string.IsNullOrEmpty(sessionId) && string.Equals(_endedSessionId, sessionId, StringComparison.Ordinal))
             return;

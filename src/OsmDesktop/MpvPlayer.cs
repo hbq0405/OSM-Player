@@ -127,6 +127,10 @@ internal sealed class MpvPlayer : IDisposable
         SetOption("cache", "yes");
         SetOption("demuxer-max-bytes", audioOnly ? "128MiB" : "256MiB");
         SetOption("demuxer-max-back-bytes", audioOnly ? "64MiB" : "64MiB");
+        // The pinned mpv enables curl by default. Its established reads have no
+        // timeout and ignore stream-lavf-o, leaving a stalled response buffering
+        // indefinitely. Use lavf so the timeout and reconnect policy below apply.
+        SetOption("curl-enabled", "no");
         SetOption("network-timeout", "20");
         SetOption("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2");
         SetOption("audio-channels", "auto-safe");
