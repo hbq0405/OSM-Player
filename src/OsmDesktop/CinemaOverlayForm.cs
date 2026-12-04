@@ -46,6 +46,9 @@ internal sealed class CinemaOverlayForm : Form
     private const byte AcSrcOver = 0x00;
     private const byte AcSrcAlpha = 0x01;
     private const int UlwAlpha = 0x02;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
 
     private readonly record struct HitItem(string Id, RectangleF Rect, string Tooltip);
 
@@ -150,25 +153,53 @@ internal sealed class CinemaOverlayForm : Form
     public void SyncBounds(Rectangle screenBounds)
     {
         if (screenBounds.Width <= 0 || screenBounds.Height <= 0) return;
-        var changed = screenBounds != _hostBounds;
+        var sizeChanged = screenBounds.Width != _hostBounds.Width || screenBounds.Height != _hostBounds.Height;
+        var posChanged = screenBounds.X != _hostBounds.X || screenBounds.Y != _hostBounds.Y;
         _hostBounds = screenBounds;
-        if (changed) _dirty = true;
-        if (Visible && _dirty) RenderAndPresent();
+        if (!Visible)
+        {
+            if (sizeChanged) _dirty = true;
+            return;
+        }
+        if (sizeChanged)
+        {
+            _dirty = true;
+            RenderAndPresent();
+        }
+        else if (posChanged)
+        {
+            if (IsHandleCreated && !IsDisposed)
+                SetWindowPos(Handle, 0, screenBounds.Left, screenBounds.Top, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate);
+        }
+        else if (_dirty)
+        {
+            RenderAndPresent();
+        }
     }
 
     public void Reveal(Form owner, Rectangle screenBounds)
     {
+        var sizeChanged = screenBounds.Width != _hostBounds.Width || screenBounds.Height != _hostBounds.Height;
+        var posChanged = screenBounds.X != _hostBounds.X || screenBounds.Y != _hostBounds.Y;
         _hostBounds = screenBounds;
         _targetAlpha = 1f;
-        _dirty = true;
         if (!Visible)
         {
+            _dirty = true;
             _lastFrameStamp = Stopwatch.GetTimestamp();
             Show(owner);
         }
-        TopMost = true;
+        if (!TopMost) TopMost = true;
         if (!_frameTimer.Enabled) _frameTimer.Start();
-        RenderAndPresent();
+        if (sizeChanged || _dirty || _fadeAlpha < 0.99f)
+        {
+            _dirty = true;
+            RenderAndPresent();
+        }
+        else if (posChanged && IsHandleCreated && !IsDisposed)
+        {
+            SetWindowPos(Handle, 0, screenBounds.Left, screenBounds.Top, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate);
+        }
     }
 
     public void FadeOut()
@@ -199,7 +230,6 @@ internal sealed class CinemaOverlayForm : Form
         base.OnMouseMove(e);
         _mouseInside = true;
         _mousePos = e.Location;
-        UserActivity?.Invoke();
 
         if (_draggingWindow)
         {
@@ -219,6 +249,8 @@ internal sealed class CinemaOverlayForm : Form
             UpdateVolumeFromX(e.X);
             return;
         }
+
+        UserActivity?.Invoke();
 
         if (!_state.Fullscreen && ResizeHitTest != null)
         {
@@ -258,6 +290,7 @@ internal sealed class CinemaOverlayForm : Form
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        var wasFadedOut = _fadeAlpha < 0.35f;
         UserActivity?.Invoke();
 
         if (e.Button == MouseButtons.Left && !_state.Fullscreen && ResizeHitTest != null)
@@ -279,6 +312,16 @@ internal sealed class CinemaOverlayForm : Form
         }
 
         if (e.Button != MouseButtons.Left) return;
+
+        // When the overlay was nearly invisible (fading out), do not accidentally trigger
+        // scrubber seeks or control clicks when the user intends to grab and drag the window.
+        if (wasFadedOut && !_state.Fullscreen)
+        {
+            _draggingWindow = true;
+            _dragStartScreen = Cursor.Position;
+            Capture = true;
+            return;
+        }
 
         if (hit == "scrubber" && _state.Duration > 0)
         {
@@ -319,6 +362,7 @@ internal sealed class CinemaOverlayForm : Form
             _draggingWindow = false;
             Capture = false;
             WindowDragFinished?.Invoke();
+            UserActivity?.Invoke();
             return;
         }
         if (_draggingScrubber)
@@ -326,13 +370,27 @@ internal sealed class CinemaOverlayForm : Form
             _draggingScrubber = false;
             Capture = false;
             UpdateScrubFromX(e.X, commit: true);
+            UserActivity?.Invoke();
             return;
         }
         if (_draggingVolume)
         {
             _draggingVolume = false;
             Capture = false;
+            UserActivity?.Invoke();
         }
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (Capture) return;
+        var wasDraggingWindow = _draggingWindow;
+        _draggingWindow = false;
+        _draggingScrubber = false;
+        _draggingVolume = false;
+        if (wasDraggingWindow)
+            WindowDragFinished?.Invoke();
     }
 
     protected override void OnMouseDoubleClick(MouseEventArgs e)
@@ -1380,6 +1438,9 @@ internal sealed class CinemaOverlayForm : Form
         public byte SourceConstantAlpha;
         public byte AlphaFormat;
     }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(nint hWnd, nint hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool UpdateLayeredWindow(

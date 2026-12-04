@@ -426,16 +426,86 @@ internal sealed class TrayApplicationContext : ApplicationContext
             }
         }
 
+        var nextMediaPath = Environment.GetEnvironmentVariable("OSM_SMOKE_NEXT_MEDIA");
+        var autoAdvanceTested = !string.IsNullOrWhiteSpace(nextMediaPath) && File.Exists(nextMediaPath);
+        var autoAdvanceEndedSeen = false;
+        var autoAdvanceNextPlaying = false;
+        double autoAdvanceNextMaxTime = 0;
+        if (autoAdvanceTested)
+        {
+            _player.SetFullscreen(false);
+            var eofDeadline = DateTime.UtcNow.AddSeconds(8);
+            long seenSeq = 0;
+            while (DateTime.UtcNow < eofDeadline)
+            {
+                await Task.Delay(120);
+                var stJson = await http.GetStringAsync($"/state?sessionId=smoke-http-1&after={seenSeq}");
+                using var doc = JsonDocument.Parse(stJson);
+                if (doc.RootElement.TryGetProperty("events", out var evs) && evs.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var ev in evs.EnumerateArray())
+                    {
+                        if (ev.TryGetProperty("seq", out var sq)) seenSeq = Math.Max(seenSeq, sq.GetInt64());
+                        if (ev.TryGetProperty("type", out var tp) && tp.GetString() == "ended")
+                            autoAdvanceEndedSeen = true;
+                    }
+                }
+                if (autoAdvanceEndedSeen) break;
+            }
+
+            if (autoAdvanceEndedSeen)
+            {
+                var nextUrl = Path.GetFullPath(nextMediaPath!);
+                var nextPlayBody = JsonSerializer.Serialize(new BridgeMessage
+                {
+                    Type = "play",
+                    SessionId = "smoke-http-2",
+                    ItemId = "smoke-item-2",
+                    Title = Path.GetFileName(nextUrl),
+                    Url = nextUrl,
+                    StartTime = 0,
+                    HasPrev = true,
+                    HasNext = false
+                });
+                using var nextPlayRes = await http.PostAsync("/play", new StringContent(nextPlayBody, System.Text.Encoding.UTF8, "application/json"));
+                if (nextPlayRes.IsSuccessStatusCode)
+                {
+                    var nextDeadline = DateTime.UtcNow.AddSeconds(8);
+                    while (DateTime.UtcNow < nextDeadline)
+                    {
+                        await Task.Delay(120);
+                        var stJson = await http.GetStringAsync("/state?sessionId=smoke-http-2");
+                        using var doc = JsonDocument.Parse(stJson);
+                        var st = doc.RootElement.GetProperty("state");
+                        var sid = st.GetProperty("sessionId").GetString() ?? "";
+                        var paused = st.GetProperty("paused").GetBoolean();
+                        var cur = st.GetProperty("currentTime").GetDouble();
+                        if (sid == "smoke-http-2")
+                        {
+                            autoAdvanceNextMaxTime = Math.Max(autoAdvanceNextMaxTime, cur);
+                            if (!paused && autoAdvanceNextMaxTime >= 0.8)
+                            {
+                                autoAdvanceNextPlaying = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         var previewBifFrames = _player.PreviewBifFrameCount;
+        var stopSessionId = autoAdvanceTested && autoAdvanceEndedSeen ? "smoke-http-2" : "smoke-http-1";
         using var stopRes = await http.PostAsync("/command",
-            new StringContent("{\"type\":\"stop\",\"sessionId\":\"smoke-http-1\"}", System.Text.Encoding.UTF8, "application/json"));
+            new StringContent($"{{\"type\":\"stop\",\"sessionId\":\"{stopSessionId}\"}}", System.Text.Encoding.UTF8, "application/json"));
         var stopOk = stopRes.IsSuccessStatusCode && !_player.Visible && !_player.IsOverlayVisible && !_player.IsFullscreen;
 
         var linkedHardSeeks = _player.LinkedAudioHardSeekCount;
         var ok = pnaAllowed && healthOk && updaterParserOk && playOk && stopOk
             && maxTime >= 0.8 && videoW > 0 && audioCh > 0 && visible && topMost && framelessMini && aspectMatched
             && trueFullscreenVideo100Pct && returnedMini
-            && (!linkedAudioTested || (linkedAudioActiveSeen && linkedHardSeeks <= 1));
+            && (!linkedAudioTested || (linkedAudioActiveSeen && linkedHardSeeks <= 1))
+            && (!autoAdvanceTested || (autoAdvanceEndedSeen && autoAdvanceNextPlaying));
 
         var report = new
         {
@@ -449,6 +519,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
             linkedAudioTested,
             linkedAudioActiveSeen,
             linkedHardSeeks,
+            autoAdvanceTested,
+            autoAdvanceEndedSeen,
+            autoAdvanceNextPlaying,
+            autoAdvanceNextMaxTime = Math.Round(autoAdvanceNextMaxTime, 3),
             maxTime = Math.Round(maxTime, 3),
             videoCodec,
             audioCodec,

@@ -17,6 +17,7 @@ internal static class MpvInterop
 
     public const int MpvEventNone = 0;
     public const int MpvEventShutdown = 1;
+    public const int MpvEventCommandReply = 5;
     public const int MpvEventStartFile = 6;
     public const int MpvEventEndFile = 7;
     public const int MpvEventFileLoaded = 8;

@@ -153,18 +153,45 @@ internal sealed class DanmakuOverlayForm : Form
             return;
         }
 
+        var wasVisible = Visible;
+        var sizeChanged = videoScreenBounds.Width != _hostBounds.Width || videoScreenBounds.Height != _hostBounds.Height;
+        var posChanged = videoScreenBounds.X != _hostBounds.X || videoScreenBounds.Y != _hostBounds.Y;
+        var topMostChanged = TopMost != owner.TopMost;
+
         _hostBounds = videoScreenBounds;
         _targetWidth = videoScreenBounds.Width;
         _targetHeight = videoScreenBounds.Height;
 
-        if (!Visible)
+        if (!wasVisible)
         {
             Bounds = videoScreenBounds;
             Show(owner);
         }
 
-        if (TopMost != owner.TopMost)
+        if (topMostChanged)
             TopMost = owner.TopMost;
+
+        if (wasVisible && !sizeChanged && !topMostChanged)
+        {
+            if (posChanged && IsHandleCreated)
+            {
+                SetWindowPos(
+                    Handle,
+                    0,
+                    videoScreenBounds.X,
+                    videoScreenBounds.Y,
+                    0,
+                    0,
+                    SwpNoSize | SwpNoZOrder | SwpNoActivate);
+            }
+            if (!_active)
+            {
+                _active = true;
+                EnsureRenderThreadStarted();
+                _wakeEvent.Set();
+            }
+            return;
+        }
 
         // Keep strictly above PlayerForm (video) and strictly below CinemaOverlayForm / HUD.
         // Only insert after aboveForm if both windows share the same Z-band (avoids promoting unpinned danmaku to TopMost).

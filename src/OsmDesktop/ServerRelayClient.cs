@@ -209,22 +209,42 @@ internal sealed class ServerRelayClient : IDisposable
 
     private async Task PostReportAsync(PairedServerEntry source, PlayerSnapshot state, string? eventType, string? sessionId)
     {
-        try
+        var maxAttempts = string.IsNullOrEmpty(eventType) ? 1 : 3;
+        var url = $"{source.ApiOrigin.TrimEnd('/')}/api/tv/DesktopPlayer/Report";
+        var payload = new Dictionary<string, object?>
         {
-            var url = $"{source.ApiOrigin.TrimEnd('/')}/api/tv/DesktopPlayer/Report";
-            using var req = new HttpRequestMessage(HttpMethod.Post, url);
-            req.Headers.TryAddWithoutValidation("X-Emby-Token", source.Token);
-            var payload = new Dictionary<string, object?>
+            ["ClientId"] = source.ClientId,
+            ["State"] = state,
+            ["Event"] = string.IsNullOrEmpty(eventType) ? null : new { type = eventType, sessionId = sessionId ?? "" }
+        };
+        var body = JsonSerializer.Serialize(payload);
+
+        for (var attempt = 0; attempt < maxAttempts && !_disposed; attempt++)
+        {
+            try
             {
-                ["ClientId"] = source.ClientId,
-                ["State"] = state,
-                ["Event"] = string.IsNullOrEmpty(eventType) ? null : new { type = eventType, sessionId = sessionId ?? "" }
-            };
-            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            using var _ = await _http.SendAsync(req, cts.Token);
+                using var req = new HttpRequestMessage(HttpMethod.Post, url);
+                req.Headers.TryAddWithoutValidation("X-Emby-Token", source.Token);
+                req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                using var res = await _http.SendAsync(req, cts.Token);
+                if (res.IsSuccessStatusCode ||
+                    res.StatusCode == HttpStatusCode.Unauthorized ||
+                    res.StatusCode == HttpStatusCode.Forbidden)
+                {
+                    return;
+                }
+            }
+            catch
+            {
+                // Retry below for critical player actions like ended/next/prev.
+            }
+
+            if (attempt + 1 < maxAttempts && !_disposed)
+            {
+                try { await Task.Delay(attempt == 0 ? 350 : 900); } catch { return; }
+            }
         }
-        catch { }
     }
 
     public void Dispose()

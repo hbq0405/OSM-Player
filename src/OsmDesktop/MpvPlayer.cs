@@ -64,6 +64,10 @@ internal sealed class MpvPlayer : IDisposable
 
     private bool _eofFiredForCurrentFile;
     private long _fileGeneration;
+    private long _executedLoadGen;
+    private long _activePlaylistEntryId;
+    private bool _awaitingStartFile;
+    private bool _unpauseOnFileLoaded;
 
     private const string DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
@@ -108,9 +112,13 @@ internal sealed class MpvPlayer : IDisposable
             SetOption("osd-font-size", "26");
             SetOption("osd-duration", "1600");
             SetOption("demuxer-readahead-secs", "60");
+            SetOption("input-cursor", "no");
+            SetOption("window-dragging", "no");
         }
 
         SetOption("keep-open", "yes");
+        SetOption("keep-open-pause", "no");
+        SetOption("reset-on-next-file", "pause");
         SetOption("osc", "no");
         SetOption("osd-bar", "no");
         SetOption("input-default-bindings", "no");
@@ -120,6 +128,7 @@ internal sealed class MpvPlayer : IDisposable
         SetOption("demuxer-max-bytes", audioOnly ? "128MiB" : "256MiB");
         SetOption("demuxer-max-back-bytes", audioOnly ? "64MiB" : "64MiB");
         SetOption("network-timeout", "20");
+        SetOption("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2");
         SetOption("audio-channels", "auto-safe");
         SetOption("tls-verify", allowInsecureTls ? "no" : "yes");
         SetOption("volume", Math.Clamp(initialVolume, 0, 150).ToString("0", CultureInfo.InvariantCulture));
@@ -218,7 +227,10 @@ internal sealed class MpvPlayer : IDisposable
         lock (_lock)
         {
             if (_handle == 0 || _disposing) return;
-            Interlocked.Increment(ref _fileGeneration);
+            var gen = Interlocked.Increment(ref _fileGeneration);
+            _awaitingStartFile = true;
+            _unpauseOnFileLoaded = true;
+            _activePlaylistEntryId = 0;
             _eofFiredForCurrentFile = false;
             FileIsLoaded = false;
             EofReached = false;
@@ -237,28 +249,31 @@ internal sealed class MpvPlayer : IDisposable
             CacheSpeedBytesPerSec = 0;
             AudioChannels = 0;
 
-            SetPropertyStringLocked("user-agent", string.IsNullOrWhiteSpace(userAgent) ? DefaultUserAgent : userAgent.Trim());
+            CommandAsyncLocked("set", "user-agent", string.IsNullOrWhiteSpace(userAgent) ? DefaultUserAgent : userAgent.Trim());
 
             if (headers is { Count: > 0 })
             {
                 var formatted = string.Join(",", headers
                     .Where(kv => !string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
                     .Select(kv => $"{kv.Key.Trim()}: {kv.Value.Trim()}"));
-                SetPropertyStringLocked("http-header-fields", formatted);
+                CommandAsyncLocked("set", "http-header-fields", formatted);
             }
             else
             {
-                SetPropertyStringLocked("http-header-fields", "");
+                CommandAsyncLocked("set", "http-header-fields", "");
             }
 
-            SetPropertyStringLocked("start", startTime > 0.2 ? startTime.ToString("0.###", CultureInfo.InvariantCulture) : "none");
-            SetPropertyStringLocked("sid", "no");
-            SetPropertyFlagLocked("pause", false);
+            CommandAsyncLocked("set", "start", startTime > 0.2 ? startTime.ToString("0.###", CultureInfo.InvariantCulture) : "none");
+            CommandAsyncLocked("set", "sid", "no");
             if (speed is > 0.2 and <= 4.0)
-                SetPropertyDoubleLocked("speed", speed.Value);
+            {
+                Speed = speed.Value;
+                CommandAsyncLocked("set", "speed", speed.Value.ToString("0.###", CultureInfo.InvariantCulture));
+            }
 
-            Log($"Load url={url}");
-            CommandAsyncLocked("loadfile", url, "replace");
+            Log($"Load gen={gen} url={url}");
+            CommandAsyncLocked((ulong)gen, "loadfile", url, "replace");
+            CommandAsyncLocked("set", "pause", "no");
             Log("Load CommandAsyncLocked returned");
         }
         StateChanged?.Invoke();
@@ -269,7 +284,11 @@ internal sealed class MpvPlayer : IDisposable
         lock (_lock)
         {
             if (_handle == 0 || _disposing) return;
-            _eofFiredForCurrentFile = false;
+            Interlocked.Increment(ref _fileGeneration);
+            _awaitingStartFile = false;
+            _unpauseOnFileLoaded = false;
+            _activePlaylistEntryId = 0;
+            _eofFiredForCurrentFile = true;
             FileIsLoaded = false;
             EofReached = false;
             Seeking = false;
@@ -285,7 +304,9 @@ internal sealed class MpvPlayer : IDisposable
         lock (_lock)
         {
             if (_handle == 0 || _disposing) return;
-            SetPropertyFlagLocked("pause", paused);
+            _unpauseOnFileLoaded = !paused && _awaitingStartFile;
+            Paused = paused;
+            CommandAsyncLocked("set", "pause", paused ? "yes" : "no");
         }
     }
 
@@ -537,7 +558,9 @@ internal sealed class MpvPlayer : IDisposable
         finally { MpvInterop.mpv_free(ptr); }
     }
 
-    private void CommandAsyncLocked(params string[] args)
+    private void CommandAsyncLocked(params string[] args) => CommandAsyncLocked(0, args);
+
+    private void CommandAsyncLocked(ulong replyUserdata, params string[] args)
     {
         var ptrs = new nint[args.Length + 1];
         try
@@ -550,7 +573,7 @@ internal sealed class MpvPlayer : IDisposable
                 ptrs[i] = mem;
             }
             ptrs[args.Length] = 0;
-            MpvInterop.mpv_command_async(_handle, 0, ptrs);
+            MpvInterop.mpv_command_async(_handle, replyUserdata, ptrs);
         }
         finally
         {
@@ -581,37 +604,122 @@ internal sealed class MpvPlayer : IDisposable
                 case MpvInterop.MpvEventShutdown:
                     return;
 
-                case MpvInterop.MpvEventStartFile:
-                    Buffering = true;
-                    StateChanged?.Invoke();
-                    break;
-
-                case MpvInterop.MpvEventFileLoaded:
-                    Buffering = false;
-                    FileIsLoaded = true;
-                    EofReached = false;
-                    RefreshTracks();
-                    FileLoaded?.Invoke();
-                    StateChanged?.Invoke();
-                    break;
-
-                case MpvInterop.MpvEventEndFile:
-                    Buffering = false;
-                    if (ev.Data != 0)
+                case MpvInterop.MpvEventCommandReply:
+                    if (ev.ReplyUserdata != 0)
                     {
-                        var end = Marshal.PtrToStructure<MpvInterop.MpvEventEndFileData>(ev.Data);
-                        if (end.Reason == MpvInterop.MpvEndFileReasonError)
+                        string? loadErr = null;
+                        lock (_lock)
                         {
-                            PlaybackError?.Invoke($"播放失败：{MpvInterop.ErrorText(end.Error)}");
+                            var replyGen = (long)ev.ReplyUserdata;
+                            if (replyGen > _executedLoadGen)
+                                _executedLoadGen = replyGen;
+                            if (replyGen == Volatile.Read(ref _fileGeneration) && ev.Error < 0)
+                            {
+                                _awaitingStartFile = false;
+                                _unpauseOnFileLoaded = false;
+                                Buffering = false;
+                                loadErr = $"播放失败：{MpvInterop.ErrorText(ev.Error)}";
+                            }
                         }
-                        else if (end.Reason == MpvInterop.MpvEndFileReasonEof && !_eofFiredForCurrentFile)
+                        if (loadErr != null)
                         {
-                            _eofFiredForCurrentFile = true;
-                            PlaybackEnded?.Invoke();
+                            PlaybackError?.Invoke(loadErr);
+                            StateChanged?.Invoke();
                         }
                     }
-                    StateChanged?.Invoke();
                     break;
+
+                case MpvInterop.MpvEventStartFile:
+                {
+                    var startEntryId = ev.Data != 0 ? Marshal.ReadInt64(ev.Data) : 0;
+                    var accepted = false;
+                    lock (_lock)
+                    {
+                        if (!_awaitingStartFile || _executedLoadGen >= Volatile.Read(ref _fileGeneration))
+                        {
+                            _activePlaylistEntryId = startEntryId;
+                            _awaitingStartFile = false;
+                            _eofFiredForCurrentFile = false;
+                            FileIsLoaded = false;
+                            EofReached = false;
+                            Buffering = true;
+                            accepted = true;
+                        }
+                    }
+                    if (accepted) StateChanged?.Invoke();
+                    break;
+                }
+
+                case MpvInterop.MpvEventFileLoaded:
+                {
+                    var accepted = false;
+                    lock (_lock)
+                    {
+                        if (!_awaitingStartFile)
+                        {
+                            Buffering = false;
+                            FileIsLoaded = true;
+                            EofReached = false;
+                            if (_unpauseOnFileLoaded)
+                            {
+                                _unpauseOnFileLoaded = false;
+                                Paused = false;
+                                CommandAsyncLocked("set", "pause", "no");
+                            }
+                            accepted = true;
+                        }
+                    }
+                    if (accepted)
+                    {
+                        RefreshTracks();
+                        FileLoaded?.Invoke();
+                        StateChanged?.Invoke();
+                    }
+                    break;
+                }
+
+                case MpvInterop.MpvEventEndFile:
+                {
+                    var stale = false;
+                    var fireEnded = false;
+                    string? errMsg = null;
+                    MpvInterop.MpvEventEndFileData end = default;
+                    var hasData = ev.Data != 0;
+                    if (hasData)
+                        end = Marshal.PtrToStructure<MpvInterop.MpvEventEndFileData>(ev.Data);
+
+                    lock (_lock)
+                    {
+                        if (_awaitingStartFile || (hasData && _activePlaylistEntryId != 0 && end.PlaylistEntryId != 0 && end.PlaylistEntryId != _activePlaylistEntryId))
+                        {
+                            stale = true;
+                        }
+                        else
+                        {
+                            Buffering = false;
+                            if (hasData)
+                            {
+                                if (end.Reason == MpvInterop.MpvEndFileReasonError)
+                                {
+                                    errMsg = $"播放失败：{MpvInterop.ErrorText(end.Error)}";
+                                }
+                                else if (end.Reason == MpvInterop.MpvEndFileReasonEof && !_eofFiredForCurrentFile)
+                                {
+                                    _eofFiredForCurrentFile = true;
+                                    fireEnded = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if (!stale)
+                    {
+                        if (errMsg != null) PlaybackError?.Invoke(errMsg);
+                        else if (fireEnded) PlaybackEnded?.Invoke();
+                        StateChanged?.Invoke();
+                    }
+                    break;
+                }
 
                 case MpvInterop.MpvEventPropertyChange:
                     if (ev.Data != 0)
@@ -625,33 +733,51 @@ internal sealed class MpvPlayer : IDisposable
     {
         var name = MpvInterop.PtrToUtf8(prop.Name);
         var notify = true;
+        bool awaitingStart;
+        lock (_lock) awaitingStart = _awaitingStartFile;
 
         switch (name)
         {
             case "time-pos" when prop.Format == MpvInterop.MpvFormatDouble && prop.Data != 0:
+                if (awaitingStart) { notify = false; break; }
                 CurrentTime = Marshal.PtrToStructure<double>(prop.Data);
                 UpdateClockAnchor(CurrentTime);
                 break;
             case "duration" when prop.Format == MpvInterop.MpvFormatDouble && prop.Data != 0:
+                if (awaitingStart) { notify = false; break; }
                 Duration = Marshal.PtrToStructure<double>(prop.Data);
                 break;
             case "pause" when prop.Format == MpvInterop.MpvFormatFlag && prop.Data != 0:
+                if (awaitingStart) { notify = false; break; }
                 Paused = Marshal.ReadInt32(prop.Data) != 0;
                 break;
             case "paused-for-cache" when prop.Format == MpvInterop.MpvFormatFlag && prop.Data != 0:
+                if (awaitingStart) { notify = false; break; }
                 Buffering = Marshal.ReadInt32(prop.Data) != 0;
                 break;
             case "seeking" when prop.Format == MpvInterop.MpvFormatFlag && prop.Data != 0:
+                if (awaitingStart) { notify = false; break; }
                 Seeking = Marshal.ReadInt32(prop.Data) != 0;
                 break;
             case "eof-reached" when prop.Format == MpvInterop.MpvFormatFlag && prop.Data != 0:
-                EofReached = Marshal.ReadInt32(prop.Data) != 0;
-                if (EofReached && !_eofFiredForCurrentFile)
+            {
+                if (awaitingStart) { notify = false; break; }
+                var reached = Marshal.ReadInt32(prop.Data) != 0;
+                var fireEnded = false;
+                lock (_lock)
                 {
-                    _eofFiredForCurrentFile = true;
-                    PlaybackEnded?.Invoke();
+                    if (_awaitingStartFile) { notify = false; break; }
+                    EofReached = reached;
+                    if (reached && FileIsLoaded && !_eofFiredForCurrentFile)
+                    {
+                        _eofFiredForCurrentFile = true;
+                        fireEnded = true;
+                    }
                 }
+                if (fireEnded)
+                    PlaybackEnded?.Invoke();
                 break;
+            }
             case "volume" when prop.Format == MpvInterop.MpvFormatDouble && prop.Data != 0:
                 Volume = Marshal.PtrToStructure<double>(prop.Data);
                 break;

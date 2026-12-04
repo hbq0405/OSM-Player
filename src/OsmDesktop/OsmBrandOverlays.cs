@@ -146,6 +146,15 @@ internal abstract class LayeredOverlayForm : Form
     private const byte AcSrcOver = 0x00;
     private const byte AcSrcAlpha = 0x01;
     private const int UlwAlpha = 0x02;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
+
+    protected void MoveLayeredWindow(Point screenLocation)
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        SetWindowPos(Handle, 0, screenLocation.X, screenLocation.Y, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate);
+    }
 
     protected LayeredOverlayForm()
     {
@@ -223,6 +232,9 @@ internal abstract class LayeredOverlayForm : Form
     }
 
     [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(nint hWnd, nint hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern bool UpdateLayeredWindow(
         nint hwnd, nint hdcDst, ref NativePoint pptDst, ref NativeSize psize,
         nint hdcSrc, ref NativePoint pprSrc, int crKey, ref BlendFunction pblend, int dwFlags);
@@ -252,6 +264,8 @@ internal sealed class BufferingOverlayForm : LayeredOverlayForm
     private string _message = "";
     private Rectangle _anchorScreenBounds;
     private bool _compact;
+    private int _lastWidth;
+    private int _lastHeight;
     private float _angle;
     private long _lastStamp;
 
@@ -278,9 +292,18 @@ internal sealed class BufferingOverlayForm : LayeredOverlayForm
 
     public void Reposition(Rectangle videoScreenBounds, bool compact)
     {
+        var compactChanged = compact != _compact;
         _anchorScreenBounds = videoScreenBounds;
         _compact = compact;
-        if (Visible) RenderFrame();
+        if (!Visible) return;
+        if (!compactChanged && _lastWidth > 0 && _lastHeight > 0)
+        {
+            var x = _anchorScreenBounds.Left + (_anchorScreenBounds.Width - _lastWidth) / 2;
+            var y = _anchorScreenBounds.Top + (_anchorScreenBounds.Height - _lastHeight) / 2;
+            MoveLayeredWindow(new Point(x, y));
+            return;
+        }
+        RenderFrame();
     }
 
     public void HideLoading()
@@ -346,6 +369,8 @@ internal sealed class BufferingOverlayForm : LayeredOverlayForm
             }
         }
 
+        _lastWidth = width;
+        _lastHeight = height;
         var x = _anchorScreenBounds.Left + (_anchorScreenBounds.Width - width) / 2;
         var y = _anchorScreenBounds.Top + (_anchorScreenBounds.Height - height) / 2;
         PresentBitmap(bmp, new Point(x, y));

@@ -14,6 +14,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private const int WmNcHitTest = 0x0084;
     private const int WmNcLButtonDown = 0x00A1;
     private const int WmSizing = 0x0214;
+    private const int WmCaptureChanged = 0x0215;
     private const int HtClient = 1;
     private const int HtLeft = 10;
     private const int HtRight = 11;
@@ -91,9 +92,11 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private Point _dragStartScreen;
     private Point _dragStartForm;
     private Point _overlayDragOrigin;
+    private bool _overlayDragging;
     private bool _videoMouseDown;
     private bool _videoDragging;
     private Point _lastMouseScreen;
+    private string _endedSessionId = "";
     private double _fallbackDuration;
     private double _appliedVideoAspect;
     private bool _suppressBoundsSave;
@@ -199,11 +202,16 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _overlay.WindowDragDelta += (dx, dy) =>
         {
             if (_isFullscreen) return;
-            if (_overlayDragOrigin == Point.Empty) _overlayDragOrigin = Location;
+            if (!_overlayDragging)
+            {
+                _overlayDragging = true;
+                _overlayDragOrigin = Location;
+            }
             Location = new Point(_overlayDragOrigin.X + dx, _overlayDragOrigin.Y + dy);
         };
         _overlay.WindowDragFinished += () =>
         {
+            _overlayDragging = false;
             _overlayDragOrigin = Point.Empty;
             if (!_isFullscreen)
             {
@@ -559,6 +567,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 return true;
 
             case WmLButtonDblClk:
+                if (_videoDragging) ReleaseCapture();
                 _videoMouseDown = false;
                 _videoDragging = false;
                 _clickToggleTimer.Stop();
@@ -577,17 +586,31 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 var cur = Cursor.Position;
                 if (_videoMouseDown && !_isFullscreen)
                 {
-                    var dx = cur.X - _dragStartScreen.X;
-                    var dy = cur.Y - _dragStartScreen.Y;
-                    if (_videoDragging || Math.Abs(dx) > 6 || Math.Abs(dy) > 6)
+                    if ((Control.MouseButtons & MouseButtons.Left) != MouseButtons.Left)
                     {
-                        _videoDragging = true;
-                        _clickToggleTimer.Stop();
-                        Location = new Point(_dragStartForm.X + dx, _dragStartForm.Y + dy);
-                        return true;
+                        if (_videoDragging) ReleaseCapture();
+                        _videoMouseDown = false;
+                        _videoDragging = false;
+                    }
+                    else
+                    {
+                        var dx = cur.X - _dragStartScreen.X;
+                        var dy = cur.Y - _dragStartScreen.Y;
+                        if (_videoDragging || Math.Abs(dx) > 6 || Math.Abs(dy) > 6)
+                        {
+                            if (!_videoDragging)
+                            {
+                                _videoDragging = true;
+                                _clickToggleTimer.Stop();
+                                SetCapture(_videoHost.Handle);
+                            }
+                            Location = new Point(_dragStartForm.X + dx, _dragStartForm.Y + dy);
+                            return true;
+                        }
                     }
                 }
-                if (Math.Abs(cur.X - _lastMouseScreen.X) > 3 || Math.Abs(cur.Y - _lastMouseScreen.Y) > 3)
+                if (!_videoDragging && !_overlay.IsDraggingControl &&
+                    (Math.Abs(cur.X - _lastMouseScreen.X) > 3 || Math.Abs(cur.Y - _lastMouseScreen.Y) > 3))
                 {
                     _lastMouseScreen = cur;
                     WakeOverlay();
@@ -602,6 +625,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
                     _videoDragging = false;
                     if (wasDragging)
                     {
+                        ReleaseCapture();
                         _settings.FloatingX = Left;
                         _settings.FloatingY = Top;
                         _settings.Save();
@@ -611,6 +635,21 @@ internal sealed class PlayerForm : Form, IMessageFilter
                     _clickToggleTimer.Start();
                 }
                 return false;
+
+            case WmCaptureChanged:
+                if (_videoMouseDown || _videoDragging)
+                {
+                    var wasDragging = _videoDragging;
+                    _videoMouseDown = false;
+                    _videoDragging = false;
+                    if (wasDragging && !_isFullscreen)
+                    {
+                        _settings.FloatingX = Left;
+                        _settings.FloatingY = Top;
+                        _settings.Save();
+                    }
+                }
+                return false;
         }
         return false;
     }
@@ -618,6 +657,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
     public void Play(BridgeMessage command)
     {
         _activePlay = command;
+        _endedSessionId = "";
+        _overlayDragging = false;
+        _videoMouseDown = false;
+        _videoDragging = false;
         _lastError = null;
         _appliedVideoAspect = 0;
         _fallbackDuration = command.Duration;
@@ -793,6 +836,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
         var pos = _mpv?.CurrentTime ?? 0;
         var dur = (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration;
         _activePlay = null;
+        _endedSessionId = "";
+        _overlayDragging = false;
+        _videoMouseDown = false;
+        _videoDragging = false;
         _reporter.Stop(pos, dur, completed: false);
         _danmaku.Reset();
         _linkedAudio.Reset(_mpv, _masterVolume, _masterMuted);
@@ -998,7 +1045,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         {
             _outroAutoSkipped = true;
             _mpv.ShowOsd("已跳过片尾");
-            OnPlaybackEnded();
+            OnPlaybackEnded(fromOutroSkip: true);
         }
     }
 
@@ -1265,12 +1312,23 @@ internal sealed class PlayerForm : Form, IMessageFilter
         }
     }
 
-    private void OnPlaybackEnded()
+    private void OnPlaybackEnded() => OnPlaybackEnded(fromOutroSkip: false);
+
+    private void OnPlaybackEnded(bool fromOutroSkip)
     {
+        var active = _activePlay;
+        if (active == null) return;
+        var sessionId = active.SessionId ?? "";
+        if (!string.IsNullOrEmpty(sessionId) && string.Equals(_endedSessionId, sessionId, StringComparison.Ordinal))
+            return;
+        _endedSessionId = sessionId;
+
+        if (fromOutroSkip)
+            _mpv?.SetPaused(true);
+
         var dur = (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration;
         _reporter.Stop(dur, dur, completed: true);
-        if (_activePlay != null)
-            ActionRequested?.Invoke("ended", _activePlay.SessionId ?? "");
+        ActionRequested?.Invoke("ended", sessionId);
     }
 
     private void OnPlaybackError(string message)
@@ -1340,7 +1398,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
                     _outroAutoSkipped = true;
                     CancelOutroCountdown();
                     _mpv.ShowOsd("已自动跳过片尾");
-                    OnPlaybackEnded();
+                    OnPlaybackEnded(fromOutroSkip: true);
                 }
             }
         }
@@ -2032,6 +2090,9 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     [DllImport("user32.dll")]
     private static extern bool IsChild(nint hWndParent, nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern nint SetCapture(nint hWnd);
 
     [DllImport("user32.dll")]
     private static extern bool ReleaseCapture();
