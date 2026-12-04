@@ -1,6 +1,7 @@
 using Microsoft.Win32;
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace OsmDesktop;
@@ -362,6 +363,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
         string hwdec = "", videoCodec = "", audioCodec = "";
         int videoW = 0, videoH = 0, audioCh = 0;
         bool visible = false, topMost = false, framelessMini = false, aspectMatched = false, trueFullscreenVideo100Pct = false, returnedMini = false;
+        var checkFullscreenCursor = Environment.GetEnvironmentVariable("OSM_SMOKE_CHECK_FULLSCREEN_CURSOR") == "1";
+        bool fullscreenCursorChecked = false, fullscreenOverlayHiddenAfterIdle = false, fullscreenCursorHiddenState = false, fullscreenCursorRestoredOnExit = false;
+        bool cursorInsideFullscreen = false, fullscreenCursorHandleZeroWhileHidden = false, fullscreenCursorHandleNonZeroAfterRestore = false;
+        long threadCursorVisible = -1, threadCursorHidden = -1, threadCursorAfterExit = -1;
 
         bool blurayDiscLoaded = false;
         int blurayPlaylistCount = 0, blurayChapterCount = 0;
@@ -415,9 +420,27 @@ internal sealed class TrayApplicationContext : ApplicationContext
                     && _player.VideoHostBounds.Width == scr.Width
                     && _player.VideoHostBounds.Height == scr.Height;
 
+                if (checkFullscreenCursor)
+                {
+                    fullscreenCursorChecked = true;
+                    cursorInsideFullscreen = scr.Contains(Cursor.Position);
+                    threadCursorVisible = GetCursor().ToInt64();
+                    await Task.Delay(3100);
+                    fullscreenOverlayHiddenAfterIdle = !_player.IsOverlayVisible;
+                    fullscreenCursorHiddenState = _player.IsFullscreenCursorHidden;
+                    threadCursorHidden = GetCursor().ToInt64();
+                    fullscreenCursorHandleZeroWhileHidden = !cursorInsideFullscreen || threadCursorHidden == 0;
+                }
+
                 _player.SetFullscreen(false);
                 await Task.Delay(250);
                 returnedMini = !_player.IsFullscreen && _player.Visible && _player.VideoHostBounds.Top == 0;
+                if (checkFullscreenCursor)
+                {
+                    fullscreenCursorRestoredOnExit = !_player.IsFullscreenCursorHidden;
+                    threadCursorAfterExit = GetCursor().ToInt64();
+                    fullscreenCursorHandleNonZeroAfterRestore = !cursorInsideFullscreen || threadCursorAfterExit != 0;
+                }
 
                 // Re-enter fullscreen right before stop to verify closing directly from fullscreen leaves no shell behind.
                 _player.SetFullscreen(true);
@@ -504,6 +527,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var ok = pnaAllowed && healthOk && updaterParserOk && playOk && stopOk
             && maxTime >= 0.8 && videoW > 0 && audioCh > 0 && visible && topMost && framelessMini && aspectMatched
             && trueFullscreenVideo100Pct && returnedMini
+            && (!fullscreenCursorChecked || (fullscreenOverlayHiddenAfterIdle && fullscreenCursorHiddenState && fullscreenCursorHandleZeroWhileHidden && fullscreenCursorRestoredOnExit && fullscreenCursorHandleNonZeroAfterRestore))
             && (!linkedAudioTested || (linkedAudioActiveSeen && linkedHardSeeks <= 1))
             && (!autoAdvanceTested || (autoAdvanceEndedSeen && autoAdvanceNextPlaying));
 
@@ -538,6 +562,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
             framelessMini,
             trueFullscreenVideo100Pct,
             returnedMini,
+            fullscreenCursorChecked,
+            cursorInsideFullscreen,
+            fullscreenOverlayHiddenAfterIdle,
+            fullscreenCursorHiddenState,
+            fullscreenCursorHandleZeroWhileHidden,
+            fullscreenCursorRestoredOnExit,
+            fullscreenCursorHandleNonZeroAfterRestore,
+            threadCursorVisible,
+            threadCursorHidden,
+            threadCursorAfterExit,
             blurayDiscLoaded,
             blurayPlaylistCount,
             blurayMainPlaylist,
@@ -551,6 +585,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
         Environment.ExitCode = report.ok ? 0 : 1;
         ExitThread();
     }
+
+    [DllImport("user32.dll")]
+    private static extern nint GetCursor();
 
     private static bool IsAutoStartEnabled()
     {

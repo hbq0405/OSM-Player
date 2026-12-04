@@ -42,7 +42,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private readonly OsmSessionReporter _reporter;
     private readonly DanmakuOverlayController _danmaku;
     private readonly LinkedAudioSyncController _linkedAudio;
-    private readonly Panel _videoHost;
+    private readonly VideoHostPanel _videoHost;
     private readonly Label _statusOverlay;
     private readonly CinemaOverlayForm _overlay;
     private readonly BufferingOverlayForm _bufferingOverlay;
@@ -85,6 +85,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private bool _hasPrev;
     private bool _hasNext;
     private bool _isFullscreen;
+    private bool _fullscreenCursorHidden;
     private bool _pinnedTopMost;
     private bool _showDetails;
     private bool _menuOpen;
@@ -110,6 +111,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     public bool IsFullscreen => _isFullscreen;
     public bool IsPlayingActive => _activePlay != null && Visible;
     public bool IsOverlayVisible => _overlay.Visible;
+    public bool IsFullscreenCursorHidden => _fullscreenCursorHidden;
     public string DanmakuBackend => _danmaku.Backend;
     public double DanmakuFps => _danmaku.RenderedFps;
     public MpvPlayer? Engine => _mpv;
@@ -148,7 +150,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             Math.Clamp(settings.FloatingHeight, 180, Math.Max(180, (int)(initArea.Height * 0.9))));
         Padding = Padding.Empty;
 
-        _videoHost = new Panel
+        _videoHost = new VideoHostPanel
         {
             Dock = DockStyle.Fill,
             BackColor = Color.Black
@@ -282,8 +284,17 @@ internal sealed class PlayerForm : Form, IMessageFilter
             _hideOverlayTimer.Stop();
             if (!Visible || _menuOpen || (_mpv?.Paused ?? false) || _overlay.IsDraggingControl || _overlay.IsPointerOverControls || _outroCountdownSeconds > 0)
                 return;
+            _lastMouseScreen = Cursor.Position;
             _overlay.FadeOut();
-            if (_isFullscreen) _mpv?.SetCursorAutohide(true);
+            if (_isFullscreen) SetFullscreenCursorHidden(true);
+        };
+        _overlay.PointerLeftOverlay += () =>
+        {
+            if (Visible && _overlay.Visible && !_menuOpen && !(_mpv?.Paused ?? false))
+            {
+                _hideOverlayTimer.Stop();
+                _hideOverlayTimer.Start();
+            }
         };
 
         _clickToggleTimer = new System.Windows.Forms.Timer { Interval = 190 };
@@ -321,6 +332,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
         if (WindowState == FormWindowState.Minimized)
         {
+            SetFullscreenCursorHidden(false);
             _overlay.HideImmediate();
             _bufferingOverlay.HideLoading();
             _danmaku.HideOverlay();
@@ -362,6 +374,13 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == WmSetCursor && _fullscreenCursorHidden && (m.LParam.ToInt64() & 0xFFFF) == HtClient)
+        {
+            SetCursor(0);
+            m.Result = 1;
+            return;
+        }
+
         if (m.Msg == WmSizing && !_isFullscreen && m.LParam != 0)
         {
             var aspect = _appliedVideoAspect > 0.05 ? _appliedVideoAspect : (_mpv?.DisplayAspectRatio ?? 0);
@@ -744,7 +763,18 @@ internal sealed class PlayerForm : Form, IMessageFilter
         switch (command.Type)
         {
             case "pause":
-                _mpv?.SetPaused(command.Paused ?? true);
+                var wantPaused = command.Paused ?? true;
+                _mpv?.SetPaused(wantPaused);
+                if (wantPaused)
+                {
+                    _hideOverlayTimer.Stop();
+                    SetFullscreenCursorHidden(false);
+                }
+                else if (Visible && _overlay.Visible && !_menuOpen)
+                {
+                    _hideOverlayTimer.Stop();
+                    _hideOverlayTimer.Start();
+                }
                 PushOverlayState();
                 break;
             case "seek":
@@ -851,7 +881,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _hideOverlayTimer.Stop();
         _clickToggleTimer.Stop();
         _mpv?.Stop();
-        _mpv?.SetCursorAutohide(false);
+        SetFullscreenCursorHidden(false);
         _overlay.SetTitleLogo(null);
         _currentLogoUrl = "";
         Interlocked.Increment(ref _logoGeneration);
@@ -877,6 +907,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
     public void Shutdown()
     {
+        SetFullscreenCursorHidden(false);
         _closingApp = true;
         Application.RemoveMessageFilter(this);
         _uiTimer.Stop();
@@ -911,7 +942,6 @@ internal sealed class PlayerForm : Form, IMessageFilter
             TopMost = true;
             WindowState = FormWindowState.Normal;
             Win32WindowEffects.ApplyTrueFullscreen(Handle, screen.Bounds);
-            _mpv?.SetCursorAutohide(true);
             PushOverlayState();
             WakeOverlay();
             if (_showDetails && _mpv != null)
@@ -922,7 +952,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         }
         else
         {
-            _mpv?.SetCursorAutohide(false);
+            SetFullscreenCursorHidden(false);
             TopMost = _pinnedTopMost;
             var target = _savedFloatingBounds.Width >= MinimumSize.Width && _savedFloatingBounds.Height >= MinimumSize.Height
                 ? _savedFloatingBounds
@@ -1052,13 +1082,45 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private void WakeOverlay()
     {
         if (_activePlay == null || !Visible || WindowState == FormWindowState.Minimized || _closingApp) return;
-        if (_isFullscreen) _mpv?.SetCursorAutohide(false);
+        _lastMouseScreen = Cursor.Position;
+        SetFullscreenCursorHidden(false);
         PushOverlayState();
         _overlay.Reveal(this, _isFullscreen ? Screen.FromControl(this).Bounds : Bounds);
         SyncDanmakuOverlay();
         _hideOverlayTimer.Stop();
         if (!(_mpv?.Paused ?? false) && !_menuOpen)
             _hideOverlayTimer.Start();
+    }
+
+    private void SetFullscreenCursorHidden(bool hidden)
+    {
+        var effective = hidden && _isFullscreen && Visible && WindowState != FormWindowState.Minimized && !_menuOpen && !_closingApp;
+        if (_fullscreenCursorHidden == effective) return;
+        _fullscreenCursorHidden = effective;
+        _videoHost.HideCursor = effective;
+        _overlay.SetCursorHidden(effective);
+        _mpv?.SetCursorAutohide(effective);
+        RefreshCursorUnderPointer();
+    }
+
+    private void RefreshCursorUnderPointer()
+    {
+        if (_closingApp || IsDisposed || !IsHandleCreated) return;
+        var pt = Cursor.Position;
+        var hwndUnder = WindowFromPoint(new NativePoint(pt.X, pt.Y));
+        if (!IsPlayerCursorWindow(hwndUnder)) return;
+        if (_fullscreenCursorHidden)
+            SetCursor(0);
+        else
+            SendMessage(hwndUnder, WmSetCursor, hwndUnder, (nint)((WmMouseMove << 16) | HtClient));
+    }
+
+    private bool IsPlayerCursorWindow(nint hwnd)
+    {
+        if (hwnd == 0) return false;
+        if (IsHandleCreated && (hwnd == Handle || IsChild(Handle, hwnd))) return true;
+        if (!_overlay.IsDisposed && _overlay.IsHandleCreated && (hwnd == _overlay.Handle || IsChild(_overlay.Handle, hwnd))) return true;
+        return false;
     }
 
     private static bool IsBlurayIsoCommand(BridgeMessage command)
@@ -1214,6 +1276,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         }
         _menuOpen = true;
         _hideOverlayTimer.Stop();
+        SetFullscreenCursorHidden(false);
         var hostBounds = _isFullscreen ? Screen.FromControl(this).Bounds : Bounds;
         _blurayMenuForm.ShowForDisc(this, hostBounds, _blurayDisc, _activeBlurayPlaylist, _mpv, _mpv?.CurrentTime ?? 0, _titleText);
         PushOverlayState();
@@ -1357,6 +1420,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         if (_blurayDisc != null || _blurayLoading)
             WriteBlurayDiag($"[PLAYBACK-ERROR] {message}");
         _lastError = message;
+        SetFullscreenCursorHidden(false);
         _bufferingOverlay.HideLoading();
         ShowOverlay(message);
         PushOverlayState();
@@ -1928,6 +1992,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     {
         _menuOpen = true;
         _hideOverlayTimer.Stop();
+        SetFullscreenCursorHidden(false);
         menu.Closed += (_, _) =>
         {
             _menuOpen = false;
@@ -2094,11 +2159,37 @@ internal sealed class PlayerForm : Form, IMessageFilter
         try { BeginInvoke(action); } catch { }
     }
 
+    private sealed class VideoHostPanel : Panel
+    {
+        public bool HideCursor { get; set; }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WmSetCursor && HideCursor && (m.LParam.ToInt64() & 0xFFFF) == HtClient)
+            {
+                SetCursor(0);
+                m.Result = 1;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly struct NativePoint(int x, int y)
+    {
+        public readonly int X = x;
+        public readonly int Y = y;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeRect
     {
         public int Left, Top, Right, Bottom;
     }
+
+    [DllImport("user32.dll")]
+    private static extern nint WindowFromPoint(NativePoint point);
 
     [DllImport("user32.dll")]
     private static extern bool IsChild(nint hWndParent, nint hWnd);

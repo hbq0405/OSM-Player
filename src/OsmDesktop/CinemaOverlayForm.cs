@@ -43,6 +43,8 @@ internal sealed class CinemaOverlayForm : Form
     private const int WsExLayered = 0x00080000;
     private const int WsExNoActivate = 0x08000000;
     private const int WsExToolWindow = 0x00000080;
+    private const int WmSetCursor = 0x0020;
+    private const int HtClient = 1;
     private const byte AcSrcOver = 0x00;
     private const byte AcSrcAlpha = 0x01;
     private const int UlwAlpha = 0x02;
@@ -68,16 +70,28 @@ internal sealed class CinemaOverlayForm : Form
     private long _lastFrameStamp;
     private string _hoveredId = "";
     private Point _mousePos = new(-1, -1);
-    private bool _mouseInside;
     private bool _draggingScrubber;
     private double _scrubPreviewPos;
     private bool _draggingVolume;
     private bool _draggingWindow;
     private Point _dragStartScreen;
+    private Point _fadeOutMouseScreen;
+    private bool _hideCursor;
     private bool _dirty = true;
 
     public bool IsDraggingControl => _draggingScrubber || _draggingVolume || _draggingWindow;
-    public bool IsPointerOverControls => _mouseInside && (!string.IsNullOrEmpty(_hoveredId) || _draggingScrubber || _draggingVolume);
+    public bool IsPointerOverControls
+    {
+        get
+        {
+            if (_draggingScrubber || _draggingVolume) return true;
+            if (!Visible || _hits.Count == 0) return false;
+            var cur = Cursor.Position;
+            if (!_hostBounds.Contains(cur)) return false;
+            var local = new Point(cur.X - _hostBounds.Left, cur.Y - _hostBounds.Top);
+            return !string.IsNullOrEmpty(FindHitAt(local));
+        }
+    }
 
     public event Action? PinClicked;
     public event Action? MinimizeClicked;
@@ -101,6 +115,7 @@ internal sealed class CinemaOverlayForm : Form
     public event Action? UpdateClicked;
     public event Action? UpdateDismissed;
     public event Action? UserActivity;
+    public event Action? PointerLeftOverlay;
     public event Action<int, bool>? WheelEvent;
     public event Action<int, int>? WindowDragDelta;
     public event Action? WindowDragFinished;
@@ -129,6 +144,22 @@ internal sealed class CinemaOverlayForm : Form
     }
 
     protected override bool ShowWithoutActivation => true;
+
+    public void SetCursorHidden(bool hidden)
+    {
+        _hideCursor = hidden;
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WmSetCursor && _hideCursor && (m.LParam.ToInt64() & 0xFFFF) == HtClient)
+        {
+            SetCursor(0);
+            m.Result = 1;
+            return;
+        }
+        base.WndProc(ref m);
+    }
 
     public void SetTitleLogo(Image? logo)
     {
@@ -163,6 +194,7 @@ internal sealed class CinemaOverlayForm : Form
         }
         if (sizeChanged)
         {
+            _hoveredId = "";
             _dirty = true;
             RenderAndPresent();
         }
@@ -193,6 +225,7 @@ internal sealed class CinemaOverlayForm : Form
         if (!_frameTimer.Enabled) _frameTimer.Start();
         if (sizeChanged || _dirty || _fadeAlpha < 0.99f)
         {
+            if (sizeChanged) _hoveredId = "";
             _dirty = true;
             RenderAndPresent();
         }
@@ -205,6 +238,7 @@ internal sealed class CinemaOverlayForm : Form
     public void FadeOut()
     {
         if (IsDraggingControl) return;
+        _fadeOutMouseScreen = Cursor.Position;
         _targetAlpha = 0f;
         if (Visible && !_frameTimer.Enabled)
         {
@@ -218,6 +252,7 @@ internal sealed class CinemaOverlayForm : Form
         _draggingScrubber = false;
         _draggingVolume = false;
         _draggingWindow = false;
+        _mousePos = new Point(-1, -1);
         _hoveredId = "";
         _fadeAlpha = 0f;
         _targetAlpha = 0f;
@@ -228,12 +263,11 @@ internal sealed class CinemaOverlayForm : Form
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        _mouseInside = true;
+        var cur = Cursor.Position;
         _mousePos = e.Location;
 
         if (_draggingWindow)
         {
-            var cur = Cursor.Position;
             WindowDragDelta?.Invoke(cur.X - _dragStartScreen.X, cur.Y - _dragStartScreen.Y);
             return;
         }
@@ -250,11 +284,18 @@ internal sealed class CinemaOverlayForm : Form
             return;
         }
 
+        if (_targetAlpha <= 0.001f &&
+            Math.Abs(cur.X - _fadeOutMouseScreen.X) <= 3 &&
+            Math.Abs(cur.Y - _fadeOutMouseScreen.Y) <= 3)
+        {
+            return;
+        }
+
         UserActivity?.Invoke();
 
         if (!_state.Fullscreen && ResizeHitTest != null)
         {
-            var resizeHit = ResizeHitTest(Cursor.Position);
+            var resizeHit = ResizeHitTest(cur);
             if (resizeHit != 0)
             {
                 Cursor = CursorForResizeHit(resizeHit);
@@ -265,7 +306,8 @@ internal sealed class CinemaOverlayForm : Form
         var nextHover = FindHitAt(e.Location);
         var hoverChanged = nextHover != _hoveredId || nextHover == "scrubber";
         _hoveredId = nextHover;
-        Cursor = !string.IsNullOrEmpty(_hoveredId) ? Cursors.Hand : Cursors.Default;
+        if (!_hideCursor)
+            Cursor = !string.IsNullOrEmpty(_hoveredId) ? Cursors.Hand : Cursors.Default;
         if (hoverChanged)
         {
             _dirty = true;
@@ -276,7 +318,6 @@ internal sealed class CinemaOverlayForm : Form
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        _mouseInside = false;
         _mousePos = new Point(-1, -1);
         if (!string.IsNullOrEmpty(_hoveredId))
         {
@@ -284,7 +325,9 @@ internal sealed class CinemaOverlayForm : Form
             _dirty = true;
             RenderAndPresent();
         }
-        Cursor = Cursors.Default;
+        if (!_hideCursor) Cursor = Cursors.Default;
+        if (Visible && _targetAlpha > 0.5f && !IsDraggingControl)
+            PointerLeftOverlay?.Invoke();
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -1452,6 +1495,9 @@ internal sealed class CinemaOverlayForm : Form
 
     [DllImport("user32.dll")]
     private static extern int ReleaseDC(nint hWnd, nint hDC);
+
+    [DllImport("user32.dll")]
+    private static extern nint SetCursor(nint hCursor);
 
     [DllImport("gdi32.dll")]
     private static extern nint CreateCompatibleDC(nint hDC);

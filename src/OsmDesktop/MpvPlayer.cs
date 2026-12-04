@@ -488,7 +488,7 @@ internal sealed class MpvPlayer : IDisposable
         lock (_lock)
         {
             if (_handle == 0 || _disposing) return;
-            SetPropertyStringLocked("cursor-autohide", enabled ? "2500" : "no");
+            SetPropertyStringLocked("cursor-autohide", enabled ? "always" : "no");
         }
     }
 
