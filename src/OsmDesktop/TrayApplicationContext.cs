@@ -25,6 +25,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly NotifyIcon _trayIcon;
     private readonly Icon _icon;
     private readonly ToolStripMenuItem _statusItem;
+    private readonly ToolStripMenuItem _defaultFullscreenItem;
     private readonly ToolStripMenuItem _autoStartItem;
     private readonly ToolStripMenuItem _updateItem;
     private UpdateReleaseInfo? _availableUpdate;
@@ -66,6 +67,17 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 _player.BeginInvoke(UpdateTrayStatus);
         };
 
+        _defaultFullscreenItem = new ToolStripMenuItem("默认全屏")
+        {
+            Checked = settings.DefaultFullscreen,
+            CheckOnClick = true
+        };
+        _defaultFullscreenItem.Click += (_, _) =>
+        {
+            _settings.DefaultFullscreen = _defaultFullscreenItem.Checked;
+            _settings.Save();
+        };
+
         _autoStartItem = new ToolStripMenuItem("开机自动启动")
         {
             Checked = IsAutoStartEnabled(),
@@ -79,6 +91,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var menu = new ContextMenuStrip();
         menu.Opening += (_, _) =>
         {
+            _defaultFullscreenItem.Checked = _settings.DefaultFullscreen;
             if (!_settings.AutoCheckUpdates || _updating || _checkingUpdate || _availableUpdate != null) return;
             if (DateTime.UtcNow - _updater.LastCheckUtc >= MenuOpenCooldown)
                 _ = CheckUpdateSilentlyAsync(initialDelayMs: 0, allowRetry: false);
@@ -94,6 +107,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         stopItem.Click += (_, _) => _player.StopAndHide(notifyWeb: true);
         menu.Items.Add(stopItem);
 
+        menu.Items.Add(_defaultFullscreenItem);
         menu.Items.Add(_autoStartItem);
         menu.Items.Add(_updateItem);
 
@@ -363,6 +377,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
         string hwdec = "", videoCodec = "", audioCodec = "";
         int videoW = 0, videoH = 0, audioCh = 0;
         bool visible = false, topMost = false, framelessMini = false, aspectMatched = false, trueFullscreenVideo100Pct = false, returnedMini = false;
+        var checkDefaultFullscreen = _settings.DefaultFullscreen;
+        bool startedFullscreen = false;
         var checkFullscreenCursor = Environment.GetEnvironmentVariable("OSM_SMOKE_CHECK_FULLSCREEN_CURSOR") == "1";
         bool fullscreenCursorChecked = false, fullscreenOverlayHiddenAfterIdle = false, fullscreenCursorHiddenState = false, fullscreenCursorRestoredOnExit = false;
         bool cursorInsideFullscreen = false, fullscreenCursorHandleZeroWhileHidden = false, fullscreenCursorHandleNonZeroAfterRestore = false;
@@ -407,18 +423,30 @@ internal sealed class TrayApplicationContext : ApplicationContext
             {
                 visible = _player.Visible;
                 topMost = _player.TopMost;
-                framelessMini = _player.VideoHostBounds.Top == 0 && _player.VideoHostBounds.Left == 0 && _player.VideoHostBounds.Width == _player.ClientSize.Width;
                 videoSourceAspect = engine?.DisplayAspectRatio ?? ((double)videoW / videoH);
-                videoHostAspect = _player.VideoHostBounds.Height > 0 ? (double)_player.VideoHostBounds.Width / _player.VideoHostBounds.Height : 0;
-                aspectMatched = videoSourceAspect > 0 && Math.Abs(videoHostAspect - videoSourceAspect) <= 0.08;
-
                 var scr = Screen.FromControl(_player).Bounds;
-                _player.SetFullscreen(true);
-                await Task.Delay(300);
-                trueFullscreenVideo100Pct = _player.IsFullscreen
-                    && _player.Bounds == scr
-                    && _player.VideoHostBounds.Width == scr.Width
-                    && _player.VideoHostBounds.Height == scr.Height;
+
+                if (checkDefaultFullscreen)
+                {
+                    startedFullscreen = _player.IsFullscreen
+                        && _player.Bounds == scr
+                        && _player.VideoHostBounds.Width == scr.Width
+                        && _player.VideoHostBounds.Height == scr.Height;
+                    trueFullscreenVideo100Pct = startedFullscreen;
+                }
+                else
+                {
+                    framelessMini = _player.VideoHostBounds.Top == 0 && _player.VideoHostBounds.Left == 0 && _player.VideoHostBounds.Width == _player.ClientSize.Width;
+                    videoHostAspect = _player.VideoHostBounds.Height > 0 ? (double)_player.VideoHostBounds.Width / _player.VideoHostBounds.Height : 0;
+                    aspectMatched = videoSourceAspect > 0 && Math.Abs(videoHostAspect - videoSourceAspect) <= 0.08;
+
+                    _player.SetFullscreen(true);
+                    await Task.Delay(300);
+                    trueFullscreenVideo100Pct = _player.IsFullscreen
+                        && _player.Bounds == scr
+                        && _player.VideoHostBounds.Width == scr.Width
+                        && _player.VideoHostBounds.Height == scr.Height;
+                }
 
                 if (checkFullscreenCursor)
                 {
@@ -433,8 +461,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 }
 
                 _player.SetFullscreen(false);
-                await Task.Delay(250);
+                await Task.Delay(checkDefaultFullscreen ? 350 : 250);
                 returnedMini = !_player.IsFullscreen && _player.Visible && _player.VideoHostBounds.Top == 0;
+                if (checkDefaultFullscreen)
+                {
+                    framelessMini = _player.VideoHostBounds.Top == 0 && _player.VideoHostBounds.Left == 0 && _player.VideoHostBounds.Width == _player.ClientSize.Width;
+                    videoHostAspect = _player.VideoHostBounds.Height > 0 ? (double)_player.VideoHostBounds.Width / _player.VideoHostBounds.Height : 0;
+                    aspectMatched = videoSourceAspect > 0 && Math.Abs(videoHostAspect - videoSourceAspect) <= 0.08;
+                }
                 if (checkFullscreenCursor)
                 {
                     fullscreenCursorRestoredOnExit = !_player.IsFullscreenCursorHidden;
@@ -527,6 +561,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var ok = pnaAllowed && healthOk && updaterParserOk && playOk && stopOk
             && maxTime >= 0.8 && videoW > 0 && audioCh > 0 && visible && topMost && framelessMini && aspectMatched
             && trueFullscreenVideo100Pct && returnedMini
+            && (!checkDefaultFullscreen || startedFullscreen)
             && (!fullscreenCursorChecked || (fullscreenOverlayHiddenAfterIdle && fullscreenCursorHiddenState && fullscreenCursorHandleZeroWhileHidden && fullscreenCursorRestoredOnExit && fullscreenCursorHandleNonZeroAfterRestore))
             && (!linkedAudioTested || (linkedAudioActiveSeen && linkedHardSeeks <= 1))
             && (!autoAdvanceTested || (autoAdvanceEndedSeen && autoAdvanceNextPlaying));
@@ -562,6 +597,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
             framelessMini,
             trueFullscreenVideo100Pct,
             returnedMini,
+            checkDefaultFullscreen,
+            startedFullscreen,
             fullscreenCursorChecked,
             cursorInsideFullscreen,
             fullscreenOverlayHiddenAfterIdle,

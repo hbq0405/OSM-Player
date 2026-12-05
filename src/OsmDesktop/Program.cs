@@ -29,7 +29,10 @@ internal static class Program
         }
 
         if (!string.IsNullOrWhiteSpace(smokeMedia))
+        {
             settings.ReadOnly = true;
+            settings.DefaultFullscreen = Environment.GetEnvironmentVariable("OSM_SMOKE_DEFAULT_FULLSCREEN") == "1";
+        }
         else
             RegisterProtocolHandler();
 

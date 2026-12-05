@@ -15,6 +15,7 @@ internal sealed class AppSettings
     public int ListenPort { get; set; } = 48621;
     public double Volume { get; set; } = 100;
     public bool PinnedTopMost { get; set; } = true;
+    public bool DefaultFullscreen { get; set; }
     public int FloatingWidth { get; set; } = 460;
     public int FloatingHeight { get; set; } = 316;
     public int FloatingX { get; set; } = -1;

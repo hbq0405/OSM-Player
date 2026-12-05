@@ -704,26 +704,45 @@ internal sealed class PlayerForm : Form, IMessageFilter
         UpdateTitleLogo(command.LogoUrl, _keepTitleText, command.Token);
         StartPreviewBifLoad(command);
 
-        if (WindowState == FormWindowState.Minimized)
+        var wasHidden = !Visible;
+        var wasMinimized = WindowState == FormWindowState.Minimized;
+        if (wasMinimized)
         {
             ShowInTaskbar = false;
             WindowState = FormWindowState.Normal;
         }
 
+        var shouldStartFullscreen = command.Fullscreen == true ||
+            (command.Fullscreen != false && _settings.DefaultFullscreen && (wasHidden || wasMinimized));
+
         if (!Visible)
         {
-            TopMost = _pinnedTopMost;
             PositionFloatingWindow(resetCorner: false);
-            Show();
-            Win32WindowEffects.SetRoundedCorners(Handle, !_isFullscreen);
+            if (shouldStartFullscreen && !_isFullscreen)
+            {
+                _savedFloatingBounds = Bounds;
+                _isFullscreen = true;
+                var screen = Screen.FromControl(this);
+                ShowInTaskbar = false;
+                TopMost = true;
+                WindowState = FormWindowState.Normal;
+                Bounds = screen.Bounds;
+                Show();
+                Win32WindowEffects.ApplyTrueFullscreen(Handle, screen.Bounds);
+            }
+            else
+            {
+                TopMost = _pinnedTopMost;
+                Show();
+                Win32WindowEffects.SetRoundedCorners(Handle, !_isFullscreen);
+            }
         }
         else if (!_isFullscreen)
         {
             TopMost = _pinnedTopMost;
+            if (shouldStartFullscreen)
+                SetFullscreen(true);
         }
-
-        if (command.Fullscreen == true && !_isFullscreen)
-            SetFullscreen(true);
 
         EnsureMpv();
         ShowOverlay(null);
@@ -1587,6 +1606,13 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _mpv?.ShowOsd(_pinnedTopMost ? "已开启窗口置顶" : "已取消窗口置顶");
     }
 
+    private void ToggleDefaultFullscreen()
+    {
+        _settings.DefaultFullscreen = !_settings.DefaultFullscreen;
+        _settings.Save();
+        _mpv?.ShowOsd(_settings.DefaultFullscreen ? "已开启默认全屏" : "已取消默认全屏");
+    }
+
     private Rectangle ComputeFloatingBounds(bool resetCorner)
     {
         var area = (Screen.PrimaryScreen ?? Screen.AllScreens[0]).WorkingArea;
@@ -1772,6 +1798,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
             }
             menu.Items.Add(sizeSub);
         }
+
+        var defaultFullscreenItem = new ToolStripMenuItem("默认全屏") { Checked = _settings.DefaultFullscreen };
+        defaultFullscreenItem.Click += (_, _) => ToggleDefaultFullscreen();
+        menu.Items.Add(defaultFullscreenItem);
 
         var pinItem = new ToolStripMenuItem("窗口置顶") { Checked = _pinnedTopMost };
         pinItem.Click += (_, _) => TogglePin();
