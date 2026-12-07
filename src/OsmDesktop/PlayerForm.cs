@@ -1327,6 +1327,12 @@ internal sealed class PlayerForm : Form, IMessageFilter
             if (string.IsNullOrWhiteSpace(track.Title) && string.IsNullOrWhiteSpace(track.Lang))
                 return bd.FormatLabel(ordinal);
         }
+        if (_activeBlurayPlaylist == null && _activePlay?.AudioLabels is { Count: > 0 } labels && ordinal >= 0 && ordinal < labels.Count)
+        {
+            var serverLabel = labels[ordinal]?.Trim();
+            if (!string.IsNullOrWhiteSpace(serverLabel))
+                return serverLabel;
+        }
         return track.DisplayLabel();
     }
 
@@ -1337,6 +1343,12 @@ internal sealed class PlayerForm : Form, IMessageFilter
             var bd = _activeBlurayPlaylist.SubtitleStreams[embeddedOrdinal];
             if (string.IsNullOrWhiteSpace(track.Title) && string.IsNullOrWhiteSpace(track.Lang))
                 return bd.FormatLabel(embeddedOrdinal);
+        }
+        if (!track.External && _activeBlurayPlaylist == null && _activePlay?.SubtitleLabels is { Count: > 0 } labels && embeddedOrdinal >= 0 && embeddedOrdinal < labels.Count)
+        {
+            var serverLabel = labels[embeddedOrdinal]?.Trim();
+            if (!string.IsNullOrWhiteSpace(serverLabel))
+                return serverLabel;
         }
         return track.DisplayLabel();
     }

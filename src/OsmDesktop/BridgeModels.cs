@@ -106,6 +106,12 @@ internal sealed class BridgeMessage
     [JsonPropertyName("subtitleOrdinal")]
     public int? SubtitleOrdinal { get; set; }
 
+    [JsonPropertyName("audioLabels")]
+    public List<string>? AudioLabels { get; set; }
+
+    [JsonPropertyName("subtitleLabels")]
+    public List<string>? SubtitleLabels { get; set; }
+
     [JsonPropertyName("externalSubtitles")]
     public List<ExternalSubtitleItem>? ExternalSubtitles { get; set; }
 
@@ -202,9 +208,21 @@ internal sealed class MpvTrackInfo
     public string DisplayLabel()
     {
         var parts = new List<string>();
-        if (!string.IsNullOrWhiteSpace(Title)) parts.Add(Title.Trim());
-        if (!string.IsNullOrWhiteSpace(Lang) && !parts.Any(p => p.Contains(Lang, StringComparison.OrdinalIgnoreCase)))
-            parts.Add(Lang.Trim().ToUpperInvariant());
+        var title = string.IsNullOrWhiteSpace(Title) ? null : Title.Trim();
+        if (title != null) parts.Add(title);
+        if (!string.IsNullOrWhiteSpace(Lang))
+        {
+            var rawLang = Lang.Trim();
+            var friendlyLang = FormatLanguageLabel(rawLang, Type);
+            if (!string.IsNullOrWhiteSpace(friendlyLang)
+                && (title == null || !title.Contains(rawLang, StringComparison.OrdinalIgnoreCase)
+                    && !title.Contains(friendlyLang, StringComparison.OrdinalIgnoreCase)
+                    && !(friendlyLang == "未知" || (friendlyLang.StartsWith("中文", StringComparison.Ordinal) && (title.Contains("中", StringComparison.Ordinal) || title.Contains("简", StringComparison.Ordinal) || title.Contains("繁", StringComparison.Ordinal)))
+                         || ((friendlyLang == "国语" || friendlyLang == "粤语") && (title.Contains("国语", StringComparison.Ordinal) || title.Contains("粤语", StringComparison.Ordinal) || title.Contains("普通话", StringComparison.Ordinal) || title.Contains("台配", StringComparison.Ordinal) || title.Contains("港配", StringComparison.Ordinal))))))
+            {
+                parts.Add(friendlyLang);
+            }
+        }
         if (!string.IsNullOrWhiteSpace(Codec))
             parts.Add(Codec.Trim().ToUpperInvariant());
         if (Channels is > 0)
@@ -212,6 +230,80 @@ internal sealed class MpvTrackInfo
         if (External)
             parts.Add("外挂");
         return parts.Count > 0 ? string.Join(" · ", parts) : $"轨道 #{Id}";
+    }
+
+    internal static string FormatLanguageLabel(string? code, string? trackType)
+    {
+        if (string.IsNullOrWhiteSpace(code)) return "";
+        var normalized = code.Trim().Replace('_', '-').ToLowerInvariant();
+        var parts = normalized.Split('-', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) return "";
+        var primary = parts[0];
+        var rest = parts.Length > 1 ? parts[1..] : Array.Empty<string>();
+        var isSub = string.Equals(trackType, "sub", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trackType, "subtitle", StringComparison.OrdinalIgnoreCase);
+
+        if (isSub)
+        {
+            if (primary is "yue" or "cht" or "zht")
+                return "中文繁体";
+            if (primary is "chs" or "zhs")
+                return "中文简体";
+            if (primary is "zh" or "chi" or "zho" or "cmn")
+            {
+                if (rest.Any(p => p is "hant" or "tw" or "hk" or "mo" or "cht" or "zht"))
+                    return "中文繁体";
+                if (rest.Any(p => p is "hans" or "cn" or "sg" or "chs" or "zhs"))
+                    return "中文简体";
+                return "中文";
+            }
+        }
+        else
+        {
+            if (primary == "yue")
+                return "粤语";
+            if (primary == "cmn")
+                return "国语";
+            if (primary is "zh" or "chi" or "zho")
+            {
+                if (rest.Any(p => p is "yue" or "hk" or "mo"))
+                    return "粤语";
+                if (rest.Length == 0 || rest.Any(p => p is "tw" or "cn" or "sg" or "hans" or "cmn"))
+                    return "国语";
+                return "中文";
+            }
+        }
+
+        var baseLabel = primary switch
+        {
+            "eng" or "en" => "英语",
+            "jpn" or "ja" => "日语",
+            "kor" or "ko" => "韩语",
+            "fre" or "fra" or "fr" => "法语",
+            "ger" or "deu" or "de" => "德语",
+            "spa" or "es" => "西班牙语",
+            "ita" or "it" => "意大利语",
+            "rus" or "ru" => "俄语",
+            "por" or "pt" => "葡萄牙语",
+            "tha" or "th" => "泰语",
+            "vie" or "vi" => "越南语",
+            "ind" or "id" => "印尼语",
+            "ara" or "ar" => "阿拉伯语",
+            "hin" or "hi" => "印地语",
+            "dut" or "nld" or "nl" => "荷兰语",
+            "pol" or "pl" => "波兰语",
+            "swe" or "sv" => "瑞典语",
+            "tur" or "tr" => "土耳其语",
+            "und" => "未知",
+            _ => ""
+        };
+        if (!string.IsNullOrEmpty(baseLabel))
+        {
+            if (isSub && baseLabel.EndsWith("语", StringComparison.Ordinal))
+                return baseLabel[..^1] + "文";
+            return baseLabel;
+        }
+        return code.Trim().ToUpperInvariant();
     }
 }
 
