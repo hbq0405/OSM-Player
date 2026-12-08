@@ -53,6 +53,30 @@ final class PlayerController {
         return url
     }()
 
+    /// Right-click menu (mpv context_menu.lua format: tab-separated title, command, conditions).
+    private lazy var menuConf: URL = {
+        let url = AppSettings.directory.appendingPathComponent("menu.conf")
+        let rows = [
+            "播放\tcycle pause\t\thidden=not pause",
+            "暂停\tcycle pause\t\thidden=pause",
+            "",
+            "上一集\tscript-message osm-prev",
+            "下一集\tscript-message osm-next",
+            "跳过片头 / 片尾\tscript-message osm-skip",
+            "",
+            "音轨\t$audio-tracks",
+            "字幕\t$sub-tracks",
+            "倍速",
+        ] + ["0.5", "0.75", "1", "1.25", "1.5", "2"].map { "\t\($0)x\tset speed \($0)\t\tchecked=speed == \($0)" } + [
+            "",
+            "全屏\tcycle fullscreen\t\tchecked=fullscreen",
+            "结束播放\tscript-message osm-close",
+        ]
+        try? FileManager.default.createDirectory(at: AppSettings.directory, withIntermediateDirectories: true)
+        try? (rows.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }()
+
     init(settings: AppSettings) {
         self.settings = settings
         ontop = settings.pinnedTopMost
@@ -187,7 +211,7 @@ final class PlayerController {
         if let mpv, mpv.isRunning { return mpv }
         guard let binary = MpvProcess.locateBinary() else { return nil }
         do {
-            let p = try MpvProcess(binary: binary, inputConf: inputConf, ontop: settings.pinnedTopMost)
+            let p = try MpvProcess(binary: binary, inputConf: inputConf, menuConf: menuConf, ontop: settings.pinnedTopMost)
             p.onEvent = { [weak self] in self?.handle($0) }
             p.onExit = { [weak self, weak p] in
                 guard let self, self.mpv === p else { return }

@@ -35,7 +35,7 @@ powershell -File tools\Build.ps1 -SelfContained
 - 服务端中继 `/api/tv/DesktopPlayer/Events`（SSE）与 `/Report`；
 - 自动跳过片头/片尾（`skipMode=1`）、外挂字幕、音轨/内嵌字幕序号、播完/上一集/下一集/关闭事件。
 
-播放由内置的官方 mpv（`tools/mpv-macos.lock.json` 锁定版本与 SHA-256）以独立窗口完成，VideoToolbox 硬解，使用 mpv 自带控制条。快捷键在 mpv 默认键位基础上增加：`<` / `>` 上一集/下一集，`Enter` 跳过片头片尾（自动跳片尾倒计时中按 Enter 取消），`q` 或关闭窗口结束播放。
+播放由内置的官方 mpv（`tools/mpv-macos.lock.json` 锁定版本与 SHA-256）以独立窗口完成，VideoToolbox 硬解，使用 mpv 自带控制条。快捷键在 mpv 默认键位基础上增加：`<` / `>` 上一集/下一集，`Enter` 跳过片头片尾（自动跳片尾倒计时中按 Enter 取消），`q` 或关闭窗口结束播放。画面右键是中文菜单（上一集/下一集、跳过片头片尾、音轨、字幕、倍速、全屏、结束播放），控制条左下角的音轨/字幕按钮点击后弹出轨道列表。
 
 暂未移植：弹幕、BIF 进度缩略图、蓝光 ISO 菜单、MV 联动音轨、自动更新和品牌浮层。
 

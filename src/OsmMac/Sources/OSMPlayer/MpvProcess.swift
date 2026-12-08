@@ -28,7 +28,7 @@ final class MpvProcess {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    init(binary: String, inputConf: URL, ontop: Bool) throws {
+    init(binary: String, inputConf: URL, menuConf: URL, ontop: Bool) throws {
         socketPath = NSTemporaryDirectory() + "osm-player-\(getpid()).sock"
         unlink(socketPath)
         process.executableURL = URL(fileURLWithPath: binary)
@@ -56,6 +56,10 @@ final class MpvProcess {
             "--sub-font-size=46",
             "--osd-font-size=30",
             "--screenshot-directory=~~desktop/",
+            // Right-click menu with episode controls; control-bar audio/subtitle buttons open track lists.
+            "--script-opts-append=select-menu_conf_path=\(menuConf.path)",
+            "--script-opts-append=osc-audio_track_mbtn_left_command=script-binding select/select-aid; script-message-to osc osc-hide",
+            "--script-opts-append=osc-sub_track_mbtn_left_command=script-binding select/select-sid; script-message-to osc osc-hide",
         ]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
