@@ -215,14 +215,24 @@ internal sealed class SubtitleTranslationController : IDisposable
             req.Headers.TryAddWithoutValidation("X-Emby-Device-Name", Environment.MachineName);
             req.Headers.TryAddWithoutValidation("X-Emby-Device-Id", string.IsNullOrWhiteSpace(cmd.ClientId) ? $"osm-player-{Environment.MachineName}" : cmd.ClientId);
             req.Headers.TryAddWithoutValidation("X-Emby-Version", "0.2.16");
-            if (!string.IsNullOrWhiteSpace(cmd.Token))
-                req.Headers.TryAddWithoutValidation("X-Emby-Token", cmd.Token);
+            var token = cmd.Token;
+            if (string.IsNullOrWhiteSpace(token) && cmd.Headers != null)
+                cmd.Headers.TryGetValue("X-Emby-Token", out token);
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.TryAddWithoutValidation("X-Emby-Token", token);
             if (cmd.Headers != null)
             {
                 foreach (var kv in cmd.Headers)
                 {
-                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
-                        req.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
+                    if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrWhiteSpace(kv.Value))
+                        continue;
+                    if (kv.Key.Equals("X-Emby-Token", StringComparison.OrdinalIgnoreCase)
+                        || kv.Key.Equals("X-Emby-Client", StringComparison.OrdinalIgnoreCase)
+                        || kv.Key.Equals("X-Emby-Device-Name", StringComparison.OrdinalIgnoreCase)
+                        || kv.Key.Equals("X-Emby-Device-Id", StringComparison.OrdinalIgnoreCase)
+                        || kv.Key.Equals("X-Emby-Version", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    req.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
                 }
             }
 
@@ -238,6 +248,7 @@ internal sealed class SubtitleTranslationController : IDisposable
             using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
+                WriteDiag($"[HTTP-ERR] status={(int)resp.StatusCode} item={cmd.ItemId} source={cmd.MediaSourceId} pos={positionMs}");
                 _uiInvoke(() =>
                 {
                     if (gen == _generation)
@@ -249,6 +260,7 @@ internal sealed class SubtitleTranslationController : IDisposable
             var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             var parsed = JsonSerializer.Deserialize<TranslationResponse>(raw);
             if (parsed == null) return;
+            WriteDiag($"[OK] item={cmd.ItemId} enabled={parsed.Enabled} complete={parsed.Complete} cues={parsed.Cues?.Count ?? 0} pos={positionMs}");
 
             _uiInvoke(() =>
             {
@@ -387,6 +399,23 @@ internal sealed class SubtitleTranslationController : IDisposable
         var min = totalMin % 60;
         var hours = totalMin / 60;
         return $"{hours:00}:{min:00}:{sec:00},{milli:000}";
+    }
+
+    private static void WriteDiag(string line)
+    {
+        try
+        {
+            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OSM-Player");
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, "last-subtitle-translation.log");
+            var text = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {line}{Environment.NewLine}";
+            var info = new FileInfo(path);
+            if (info.Exists && info.Length > 128 * 1024)
+                File.WriteAllText(path, text);
+            else
+                File.AppendAllText(path, text);
+        }
+        catch { }
     }
 
     public void Dispose()
