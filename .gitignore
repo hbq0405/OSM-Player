@@ -4,3 +4,4 @@ dist/
 native/mpv-2.dll
 tools/cache/
 *.user
+.build/

@@ -1,0 +1,13 @@
+{
+  "name": "mpv",
+  "version": "v0.42.0",
+  "minimumSystemVersion": "15.0",
+  "arm64": {
+    "url": "https://github.com/mpv-player/mpv/releases/download/v0.42.0/mpv-v0.42.0-macos-15-arm.zip",
+    "sha256": "be1b8d2445e6880860869c080b8710dee189721f1fa4689840db6a2c10d7be69"
+  },
+  "x86_64": {
+    "url": "https://github.com/mpv-player/mpv/releases/download/v0.42.0/mpv-v0.42.0-macos-15-intel.zip",
+    "sha256": "2d2f34350ff844b6014c35f21ca142937275e19c0c673150a8564fcd2f3bfa14"
+  }
+}

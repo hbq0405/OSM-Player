@@ -1,4 +1,4 @@
-name: Release Windows Player
+name: Release Player
 
 on:
   push:
@@ -48,3 +48,28 @@ jobs:
           files: |
             dist/OSM-Player-win-x64.zip
             dist/OSM-Player-win-x64.zip.sha256
+
+  build-macos:
+    # Runs after the Windows job so both upload into the same, already created release.
+    needs: build-windows
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build arm64 and x86_64 app bundles
+        run: |
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          ver="${tag#v}"
+          tools/build-mac.sh --arch arm64 --version "$ver" --out dist/arm64
+          tools/build-mac.sh --arch x86_64 --version "$ver" --out dist/x86_64
+
+      - name: Upload GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: |
+            dist/arm64/OSM-Player-macos-arm64.zip
+            dist/arm64/OSM-Player-macos-arm64.zip.sha256
+            dist/x86_64/OSM-Player-macos-x86_64.zip
+            dist/x86_64/OSM-Player-macos-x86_64.zip.sha256
