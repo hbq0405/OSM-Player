@@ -115,6 +115,9 @@ internal sealed class BridgeMessage
     [JsonPropertyName("externalSubtitles")]
     public List<ExternalSubtitleItem>? ExternalSubtitles { get; set; }
 
+    [JsonPropertyName("subtitleTranslation")]
+    public SubtitleTranslationPlan? SubtitleTranslation { get; set; }
+
     [JsonPropertyName("hasPrev")]
     public bool HasPrev { get; set; }
 
@@ -177,6 +180,30 @@ internal sealed class ExternalSubtitleItem
 
     [JsonPropertyName("selected")]
     public bool Selected { get; set; }
+}
+
+internal sealed class SubtitleTranslationPlan
+{
+    [JsonPropertyName("key")]
+    public string Key { get; set; } = "";
+
+    [JsonPropertyName("sourceIndex")]
+    public int SourceIndex { get; set; } = -1;
+
+    [JsonPropertyName("sourceOrdinal")]
+    public int SourceOrdinal { get; set; } = -1;
+
+    [JsonPropertyName("mode")]
+    public string Mode { get; set; } = "translate";
+
+    [JsonPropertyName("target")]
+    public string Target { get; set; } = "chs";
+
+    [JsonPropertyName("isBitmap")]
+    public bool IsBitmap { get; set; }
+
+    [JsonPropertyName("label")]
+    public string Label { get; set; } = "";
 }
 
 internal sealed class MpvTrackInfo

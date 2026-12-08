@@ -42,6 +42,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private readonly OsmSessionReporter _reporter;
     private readonly DanmakuOverlayController _danmaku;
     private readonly LinkedAudioSyncController _linkedAudio;
+    private readonly SubtitleTranslationController _subtitleTranslation;
     private readonly VideoHostPanel _videoHost;
     private readonly Label _statusOverlay;
     private readonly CinemaOverlayForm _overlay;
@@ -132,6 +133,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             settings,
             (text, ms) => _mpv?.ShowOsd(text, ms),
             () => SafeBeginInvoke(PushOverlayState));
+        _subtitleTranslation = new SubtitleTranslationController(settings.AllowInsecureTls, SafeBeginInvoke);
         _masterVolume = Math.Clamp(settings.Volume, 0, 150);
         _pinnedTopMost = settings.PinnedTopMost;
 
@@ -252,6 +254,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _blurayMenuForm.SubtitleTrackSelected += sid =>
         {
             if (_mpv == null) return;
+            _subtitleTranslation.SetEnabled(false);
             _mpv.SetSubtitleTrack(sid);
             _mpv.RefreshTracks();
             PushOverlayState();
@@ -769,6 +772,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             _mpv!.Load(command.Url!, command.Headers, command.StartTime, command.Rate, command.UserAgent);
         }
         _danmaku.Attach(_mpv!, command);
+        _subtitleTranslation.Attach(_mpv!, command);
         PushOverlayState();
         WakeOverlay();
         SyncDanmakuOverlay();
@@ -891,6 +895,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _videoDragging = false;
         _reporter.Stop(pos, dur, completed: false);
         _danmaku.Reset();
+        _subtitleTranslation.Reset();
         _linkedAudio.Reset(_mpv, _masterVolume, _masterMuted);
         _blurayMenuForm.HideMenu();
         CloseBlurayDisc();
@@ -934,6 +939,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _hideOverlayTimer.Stop();
         _clickToggleTimer.Stop();
         _danmaku.Dispose();
+        _subtitleTranslation.Dispose();
         _linkedAudio.Dispose();
         _reporter.Stop(_mpv?.CurrentTime ?? 0, (_mpv?.Duration ?? 0) > 0 ? _mpv!.Duration : _fallbackDuration, completed: false);
         _reporter.Dispose();
@@ -1399,11 +1405,14 @@ internal sealed class PlayerForm : Form, IMessageFilter
 
         if (!selectedExternal)
         {
-            if (_activePlay.SubtitleOrdinal is >= 0)
+            if (_subtitleTranslation.Active)
+                _mpv.SetSubtitleTrack("no");
+            else if (_activePlay.SubtitleOrdinal is >= 0)
                 _mpv.SetSubtitleTrack((_activePlay.SubtitleOrdinal.Value + 1).ToString());
             else
                 _mpv.SetSubtitleTrack("no");
         }
+        _subtitleTranslation.OnFileLoaded();
     }
 
     private void OnPlaybackEnded() => OnPlaybackEnded(fromOutroSkip: false);
@@ -1534,6 +1543,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
             _detailsForm.UpdateDetails(_mpv, _isFullscreen ? Screen.FromControl(this).Bounds : Bounds, _linkedAudio);
 
         _reporter.OnTick(pos, dur, _mpv.Paused);
+        _subtitleTranslation.OnTick(pos, _mpv.Seeking);
     }
 
     private void PushOverlayState()
@@ -1970,10 +1980,21 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private void PopulateSubtitleItems(ToolStripItemCollection items)
     {
         if (_mpv == null) return;
-        var tracks = _mpv.Tracks.Where(t => t.Type == "sub").ToList();
-        var offItem = new ToolStripMenuItem("关闭字幕") { Checked = !tracks.Any(t => t.Selected) };
+        var tracks = _mpv.Tracks.Where(t => t.Type == "sub" && !_subtitleTranslation.IsManagedTrack(t)).ToList();
+        if (_subtitleTranslation.Available)
+        {
+            var aiItem = new ToolStripMenuItem(_subtitleTranslation.Label) { Checked = _subtitleTranslation.Active };
+            aiItem.Click += (_, _) =>
+            {
+                _subtitleTranslation.SetEnabled(true);
+                _mpv.ShowOsd($"字幕：{_subtitleTranslation.Label}");
+            };
+            items.Add(aiItem);
+        }
+        var offItem = new ToolStripMenuItem("关闭字幕") { Checked = !_subtitleTranslation.Active && !tracks.Any(t => t.Selected) };
         offItem.Click += (_, _) =>
         {
+            _subtitleTranslation.SetEnabled(false);
             _mpv.SetSubtitleTrack("no");
             _mpv.ShowOsd("字幕：关闭");
         };
@@ -1983,10 +2004,11 @@ internal sealed class PlayerForm : Form, IMessageFilter
         foreach (var track in tracks)
         {
             var displayLabel = FormatBlurayAwareSubtitleLabel(track, track.External ? -1 : embeddedSubIdx++);
-            var item = new ToolStripMenuItem(displayLabel) { Checked = track.Selected };
+            var item = new ToolStripMenuItem(displayLabel) { Checked = !_subtitleTranslation.Active && track.Selected };
             var id = track.Id.ToString();
             item.Click += (_, _) =>
             {
+                _subtitleTranslation.SetEnabled(false);
                 _mpv.SetSubtitleTrack(id);
                 _mpv.ShowOsd($"字幕：{displayLabel}");
             };

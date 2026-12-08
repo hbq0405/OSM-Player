@@ -472,6 +472,19 @@ internal sealed class MpvPlayer : IDisposable
                 string.IsNullOrWhiteSpace(title) ? "外挂字幕" : title,
                 string.IsNullOrWhiteSpace(language) ? "" : language);
         }
+        RefreshTracks();
+    }
+
+    public void ReloadSubtitleTrack(string? sid = null)
+    {
+        lock (_lock)
+        {
+            if (_handle == 0 || _disposing) return;
+            if (string.IsNullOrWhiteSpace(sid))
+                CommandAsyncLocked("sub-reload");
+            else
+                CommandAsyncLocked("sub-reload", sid);
+        }
     }
 
     public void ShowOsd(string text, int durationMs = 1500)
