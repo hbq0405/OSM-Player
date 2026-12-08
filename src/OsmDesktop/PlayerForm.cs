@@ -1460,6 +1460,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         if (_blurayDisc != null || _blurayLoading)
             WriteBlurayDiag($"[PLAYBACK-ERROR] {message}");
         _lastError = message;
+        _subtitleTranslation.SetEnabled(false);
         SetFullscreenCursorHidden(false);
         _bufferingOverlay.HideLoading();
         ShowOverlay(message);

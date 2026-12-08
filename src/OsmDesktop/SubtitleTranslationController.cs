@@ -80,9 +80,6 @@ internal sealed class SubtitleTranslationController : IDisposable
         if (string.IsNullOrEmpty(safeKey)) safeKey = "live";
         Directory.CreateDirectory(_tempDir);
         _srtPath = Path.Combine(_tempDir, $"osm-ai-{safeKey}-{Environment.ProcessId}.srt");
-
-        if (_enabled)
-            _ = PollAsync(Math.Max(0, (long)Math.Round(command.StartTime * 1000)), _generation, _cts.Token);
     }
 
     public void OnFileLoaded()
@@ -100,6 +97,11 @@ internal sealed class SubtitleTranslationController : IDisposable
             {
                 _loadingNoticeShown = true;
                 _mpv.ShowOsd(_plan?.IsBitmap == true ? "正在识别并翻译图片字幕…" : "正在准备实时字幕翻译…", 2800);
+            }
+            if (!_loading && _cts != null && !_cts.IsCancellationRequested)
+            {
+                var startSec = _mpv.CurrentTime > 0 ? _mpv.CurrentTime : (_command?.StartTime ?? 0);
+                _ = PollAsync(Math.Max(0, (long)Math.Round(startSec * 1000)), _generation, _cts.Token);
             }
         }
     }
@@ -138,7 +140,7 @@ internal sealed class SubtitleTranslationController : IDisposable
 
     public void OnTick(double currentTimeSec, bool seeking)
     {
-        if (!Active || _mpv == null || _cts == null || _cts.IsCancellationRequested || seeking)
+        if (!Active || !_fileLoaded || _mpv == null || _cts == null || _cts.IsCancellationRequested || seeking)
             return;
 
         var subtitlePosSec = Math.Max(0, currentTimeSec - _mpv.SubtitleDelay);
@@ -211,6 +213,8 @@ internal sealed class SubtitleTranslationController : IDisposable
 
             using var req = new HttpRequestMessage(HttpMethod.Post, url);
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            if (!string.IsNullOrWhiteSpace(cmd.UserAgent))
+                req.Headers.TryAddWithoutValidation("User-Agent", cmd.UserAgent.Trim());
             req.Headers.TryAddWithoutValidation("X-Emby-Client", "OSM Player");
             req.Headers.TryAddWithoutValidation("X-Emby-Device-Name", Environment.MachineName);
             req.Headers.TryAddWithoutValidation("X-Emby-Device-Id", string.IsNullOrWhiteSpace(cmd.ClientId) ? $"osm-player-{Environment.MachineName}" : cmd.ClientId);
