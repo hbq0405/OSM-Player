@@ -36,7 +36,10 @@ final class MpvProcess {
             "--no-config",
             "--idle=yes",
             "--force-window=no",
-            "--keep-open=yes",
+            // keep-open=always still pauses at EOF with loop-playlist on; looping only makes the
+            // control-bar prev/next buttons clickable (the OSC disables them for a 1-item playlist).
+            "--keep-open=always",
+            "--loop-playlist=inf",
             "--input-ipc-server=\(socketPath)",
             "--input-conf=\(inputConf.path)",
             "--hwdec=auto-safe",
@@ -58,6 +61,8 @@ final class MpvProcess {
             "--screenshot-directory=~~desktop/",
             // Right-click menu with episode controls; control-bar audio/subtitle buttons open track lists.
             "--script-opts-append=select-menu_conf_path=\(menuConf.path)",
+            "--script-opts-append=osc-playlist_prev_mbtn_left_command=script-message osm-prev",
+            "--script-opts-append=osc-playlist_next_mbtn_left_command=script-message osm-next",
             "--script-opts-append=osc-audio_track_mbtn_left_command=script-binding select/select-aid; script-message-to osc osc-hide",
             "--script-opts-append=osc-sub_track_mbtn_left_command=script-binding select/select-sid; script-message-to osc osc-hide",
         ]
