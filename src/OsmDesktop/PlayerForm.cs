@@ -74,6 +74,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private List<ChapterRegion> _chapters = new();
     private int _skipMode;
     private bool _introAutoSkipped;
+    private readonly HashSet<string> _autoSkippedChapters = new(StringComparer.OrdinalIgnoreCase);
     private bool _outroAutoSkipped;
     private bool _outroSkipCancelled;
     private long _outroCountdownStartTicks;
@@ -688,6 +689,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _fallbackDuration = command.Duration;
         _skipMode = command.SkipMode ?? 0;
         _introAutoSkipped = false;
+        _autoSkippedChapters.Clear();
         _outroAutoSkipped = false;
         _outroSkipCancelled = false;
         _outroCountdownStartTicks = 0;
@@ -1066,11 +1068,18 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _outroCountdownSeconds = 0;
     }
 
+    private static bool IsBoundedSkipChapter(ChapterRegion chap) =>
+        chap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase) ||
+        chap.Type.Equals("commercial", StringComparison.OrdinalIgnoreCase);
+
+    private static string ChapterSkipKey(ChapterRegion chap) =>
+        $"{chap.Type}:{(long)Math.Round(chap.Start)}:{(long)Math.Round(chap.End)}";
+
     private ChapterRegion? ActiveChapterAt(double position, double duration)
     {
         if (duration <= 0 || _chapters.Count == 0) return null;
         return _chapters.FirstOrDefault(c =>
-            c.Type.Equals("intro", StringComparison.OrdinalIgnoreCase)
+            IsBoundedSkipChapter(c)
                 ? position >= c.Start && position < c.End
                 : position >= c.Start && position <= Math.Max(c.End, duration));
     }
@@ -1093,8 +1102,16 @@ internal sealed class PlayerForm : Form, IMessageFilter
         CancelOutroCountdown();
         if (chap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase) && chap.End < dur)
         {
+            _introAutoSkipped = true;
+            _autoSkippedChapters.Add(ChapterSkipKey(chap));
             _mpv.SeekAbsolute(chap.End);
             _mpv.ShowOsd("已跳过片头");
+        }
+        else if (chap.Type.Equals("commercial", StringComparison.OrdinalIgnoreCase) && chap.End < dur)
+        {
+            _autoSkippedChapters.Add(ChapterSkipKey(chap));
+            _mpv.SeekAbsolute(chap.End);
+            _mpv.ShowOsd("已跳过广告");
         }
         else
         {
@@ -1482,14 +1499,25 @@ internal sealed class PlayerForm : Form, IMessageFilter
         else if (_skipMode == 1)
         {
             var isIntro = activeChap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase);
+            var isCommercial = activeChap.Type.Equals("commercial", StringComparison.OrdinalIgnoreCase);
             if (isIntro)
             {
                 CancelOutroCountdown();
                 if (!_introAutoSkipped && activeChap.End < dur)
                 {
                     _introAutoSkipped = true;
+                    _autoSkippedChapters.Add(ChapterSkipKey(activeChap));
                     _mpv.SeekAbsolute(activeChap.End);
                     _mpv.ShowOsd("已自动跳过片头");
+                }
+            }
+            else if (isCommercial)
+            {
+                CancelOutroCountdown();
+                if (activeChap.End < dur && _autoSkippedChapters.Add(ChapterSkipKey(activeChap)))
+                {
+                    _mpv.SeekAbsolute(activeChap.End);
+                    _mpv.ShowOsd("已自动跳过广告");
                 }
             }
             else if (_mpv.Paused || _mpv.Buffering || _mpv.Seeking || !_mpv.FileIsLoaded)
@@ -1555,7 +1583,13 @@ internal sealed class PlayerForm : Form, IMessageFilter
         var activeChap = ActiveChapterAt(pos, dur);
         string? skipLabel = null;
         if (activeChap != null && _skipMode == 0)
-            skipLabel = activeChap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase) ? "跳过片头" : "跳过片尾";
+        {
+            skipLabel = activeChap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase)
+                ? "跳过片头"
+                : activeChap.Type.Equals("commercial", StringComparison.OrdinalIgnoreCase)
+                    ? "跳过广告"
+                    : "跳过片尾";
+        }
         else if (activeChap != null && _skipMode == 1 && _outroCountdownSeconds > 0)
             skipLabel = $"即将跳过片尾 {_outroCountdownSeconds} · 取消";
 

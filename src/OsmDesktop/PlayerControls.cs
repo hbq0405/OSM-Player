@@ -64,6 +64,7 @@ internal static class PlayerTheme
     public static readonly Color Hover = Color.FromArgb(46, 55, 52);
     public static readonly Color Border = Color.FromArgb(50, 60, 56);
     public static readonly Color IntroRegion = Color.FromArgb(215, 242, 193, 78);
+    public static readonly Color CommercialRegion = Color.FromArgb(215, 255, 123, 84);
     public static readonly Color CreditsRegion = Color.FromArgb(215, 118, 169, 250);
     public static readonly Color TextPrimary = Color.FromArgb(242, 245, 244);
     public static readonly Color TextMuted = Color.FromArgb(164, 176, 172);
@@ -298,7 +299,8 @@ internal sealed class MediaScrubberControl : Control
             var rx = (float)(Width * startRatio);
             var rw = Math.Max(3f, (float)(Width * (endRatio - startRatio)));
             var isIntro = chapter.Type.Equals("intro", StringComparison.OrdinalIgnoreCase);
-            var color = isIntro ? PlayerTheme.IntroRegion : PlayerTheme.CreditsRegion;
+            var isCommercial = chapter.Type.Equals("commercial", StringComparison.OrdinalIgnoreCase);
+            var color = isIntro ? PlayerTheme.IntroRegion : (isCommercial ? PlayerTheme.CommercialRegion : PlayerTheme.CreditsRegion);
 
             using var regionBrush = new SolidBrush(color);
             FillRoundedRect(e.Graphics, regionBrush, rx, trackY, rw, trackH, trackH / 2f);

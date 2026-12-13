@@ -15,8 +15,9 @@ final class PlayerController {
     private var lastError: String?
     private var timer: Timer?
 
-    // Intro/outro skip (skipMode 1 = automatic), mirrors PlayerForm.RefreshUiTick.
+    // Intro/commercial/outro skip (skipMode 1 = automatic), mirrors PlayerForm.RefreshUiTick.
     private var introAutoSkipped = false
+    private var autoSkippedChapters = Set<String>()
     private var outroAutoSkipped = false
     private var outroSkipCancelled = false
     private var outroCountdownStart: Date?
@@ -62,7 +63,7 @@ final class PlayerController {
             "",
             "上一集\tscript-message osm-prev",
             "下一集\tscript-message osm-next",
-            "跳过片头 / 片尾\tscript-message osm-skip",
+            "跳过片头 / 广告 / 片尾\tscript-message osm-skip",
             "",
             "音轨\t$audio-tracks",
             "字幕\t$sub-tracks",
@@ -100,6 +101,7 @@ final class PlayerController {
         timePos = command.startTime ?? 0
         duration = 0
         introAutoSkipped = false
+        autoSkippedChapters.removeAll()
         outroAutoSkipped = false
         outroSkipCancelled = false
         outroCountdownStart = nil
@@ -335,12 +337,20 @@ final class PlayerController {
             return
         }
         guard active?.skipMode == 1 else { return }
-        if chap.type.lowercased() == "intro" {
+        let chapType = chap.type.lowercased()
+        if chapType == "intro" {
             outroCountdownStart = nil
             if !introAutoSkipped && chap.end < effectiveDuration {
                 introAutoSkipped = true
+                autoSkippedChapters.insert(chapterSkipKey(chap))
                 mpv?.command(["seek", chap.end, "absolute"])
                 mpv?.showText("已自动跳过片头")
+            }
+        } else if chapType == "commercial" {
+            outroCountdownStart = nil
+            if chap.end < effectiveDuration && autoSkippedChapters.insert(chapterSkipKey(chap)).inserted {
+                mpv?.command(["seek", chap.end, "absolute"])
+                mpv?.showText("已自动跳过广告")
             }
         } else if paused || pausedForCache || seeking || !fileLoaded {
             outroCountdownStart = nil
@@ -359,12 +369,21 @@ final class PlayerController {
         }
     }
 
+    private func isBoundedSkipChapter(_ chap: ChapterRegion) -> Bool {
+        let t = chap.type.lowercased()
+        return t == "intro" || t == "commercial"
+    }
+
+    private func chapterSkipKey(_ chap: ChapterRegion) -> String {
+        "\(chap.type.lowercased()):\(Int(chap.start.rounded())):\(Int(chap.end.rounded()))"
+    }
+
     private func activeChapter(at pos: Double) -> ChapterRegion? {
         let dur = effectiveDuration
         guard dur > 0 else { return nil }
         return (active?.chapters ?? []).first { c in
             guard c.end > c.start else { return false }
-            return c.type.lowercased() == "intro" ? (pos >= c.start && pos < c.end) : (pos >= c.start && pos <= max(c.end, dur))
+            return isBoundedSkipChapter(c) ? (pos >= c.start && pos < c.end) : (pos >= c.start && pos <= max(c.end, dur))
         }
     }
 
@@ -377,9 +396,16 @@ final class PlayerController {
         }
         guard let chap = activeChapter(at: timePos) else { return }
         outroCountdownStart = nil
-        if chap.type.lowercased() == "intro" && chap.end < effectiveDuration {
+        let chapType = chap.type.lowercased()
+        if chapType == "intro" && chap.end < effectiveDuration {
+            introAutoSkipped = true
+            autoSkippedChapters.insert(chapterSkipKey(chap))
             mpv?.command(["seek", chap.end, "absolute"])
             mpv?.showText("已跳过片头")
+        } else if chapType == "commercial" && chap.end < effectiveDuration {
+            autoSkippedChapters.insert(chapterSkipKey(chap))
+            mpv?.command(["seek", chap.end, "absolute"])
+            mpv?.showText("已跳过广告")
         } else {
             outroAutoSkipped = true
             mpv?.showText("已跳过片尾")
