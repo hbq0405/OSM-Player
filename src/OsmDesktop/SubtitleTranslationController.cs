@@ -218,7 +218,7 @@ internal sealed class SubtitleTranslationController : IDisposable
             req.Headers.TryAddWithoutValidation("X-Emby-Client", "OSM Player");
             req.Headers.TryAddWithoutValidation("X-Emby-Device-Name", Environment.MachineName);
             req.Headers.TryAddWithoutValidation("X-Emby-Device-Id", string.IsNullOrWhiteSpace(cmd.ClientId) ? $"osm-player-{Environment.MachineName}" : cmd.ClientId);
-            req.Headers.TryAddWithoutValidation("X-Emby-Version", "0.2.20");
+            req.Headers.TryAddWithoutValidation("X-Emby-Version", "0.2.21");
             var token = cmd.Token;
             if (string.IsNullOrWhiteSpace(token) && cmd.Headers != null)
                 cmd.Headers.TryGetValue("X-Emby-Token", out token);

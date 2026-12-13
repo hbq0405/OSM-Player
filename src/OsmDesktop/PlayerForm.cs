@@ -177,8 +177,16 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _overlay.FullscreenClicked += () => SetFullscreen(!_isFullscreen);
         _overlay.CloseClicked += () => StopAndHide(notifyWeb: true);
         _overlay.PlayPauseClicked += () => { _mpv?.TogglePause(); WakeOverlay(); };
-        _overlay.PrevClicked += () => ActionRequested?.Invoke("prev", _activePlay?.SessionId ?? "");
-        _overlay.NextClicked += () => ActionRequested?.Invoke("next", _activePlay?.SessionId ?? "");
+        _overlay.PrevClicked += () =>
+        {
+            _mpv?.ShowOsd("正在切换上一集…");
+            ActionRequested?.Invoke("prev", _activePlay?.SessionId ?? "");
+        };
+        _overlay.NextClicked += () =>
+        {
+            _mpv?.ShowOsd("正在切换下一集…");
+            ActionRequested?.Invoke("next", _activePlay?.SessionId ?? "");
+        };
         _overlay.SeekRequested += sec => { CancelOutroCountdown(); _mpv?.SeekAbsolute(sec); WakeOverlay(); };
         _overlay.MuteClicked += () => { ToggleMute(); WakeOverlay(); };
         _overlay.VolumeRequested += vol => SetVolume(vol, showOsd: false);
@@ -820,6 +828,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 SetFullscreen(command.Fullscreen ?? !_isFullscreen);
                 break;
             case "stop":
+                if (!string.IsNullOrEmpty(command.SessionId) &&
+                    !string.IsNullOrEmpty(_activePlay?.SessionId) &&
+                    !string.Equals(command.SessionId, _activePlay.SessionId, StringComparison.Ordinal))
+                    break;
                 StopAndHide(notifyWeb: false);
                 break;
             case "linkedAudio":
@@ -831,6 +843,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 PushOverlayState();
                 break;
             case "metadata":
+                if (!string.IsNullOrEmpty(command.SessionId) &&
+                    !string.IsNullOrEmpty(_activePlay?.SessionId) &&
+                    !string.Equals(command.SessionId, _activePlay.SessionId, StringComparison.Ordinal))
+                    break;
                 if (!string.IsNullOrWhiteSpace(command.Title))
                 {
                     _titleText = command.Title;

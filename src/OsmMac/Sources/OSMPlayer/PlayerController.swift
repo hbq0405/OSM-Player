@@ -144,9 +144,15 @@ final class PlayerController {
         case "fullscreen":
             mpv?.set("fullscreen", command.fullscreen ?? !fullscreen)
         case "stop":
+            if let sid = command.sessionId, !sid.isEmpty,
+               let activeSid = active?.sessionId, !activeSid.isEmpty,
+               sid != activeSid { break }
             stopAndHide(notifyWeb: false)
         case "metadata":
             guard active != nil else { break }
+            if let sid = command.sessionId, !sid.isEmpty,
+               let activeSid = active?.sessionId, !activeSid.isEmpty,
+               sid != activeSid { break }
             if let title = command.title, !title.isEmpty {
                 active?.title = title
                 mpv?.set("force-media-title", title)

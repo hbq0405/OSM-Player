@@ -11,7 +11,7 @@ internal sealed class ServerRelayClient : IDisposable
     private readonly PlayerForm _player;
     private readonly HttpClient _http;
     private readonly object _lock = new();
-    private readonly Dictionary<string, CancellationTokenSource> _workers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (CancellationTokenSource Cts, string Token)> _workers = new(StringComparer.OrdinalIgnoreCase);
     private readonly System.Windows.Forms.Timer _stateTimer;
     private PairedServerEntry? _activeSource;
     private volatile bool _disposed;
@@ -53,7 +53,7 @@ internal sealed class ServerRelayClient : IDisposable
             EnsureWorker(entry);
     }
 
-    public void PairAndConnect(string apiOrigin, string clientId, string token)
+    public void PairAndConnect(string apiOrigin, string clientId, string token, bool forceRestart = true)
     {
         var origin = (apiOrigin ?? "").Trim().TrimEnd('/');
         var cid = (clientId ?? "").Trim();
@@ -61,8 +61,10 @@ internal sealed class ServerRelayClient : IDisposable
         if (string.IsNullOrEmpty(origin) || string.IsNullOrEmpty(cid) || string.IsNullOrEmpty(tok))
             return;
 
+        var entry = new PairedServerEntry { ApiOrigin = origin, ClientId = cid, Token = tok };
         _settings.UpsertPairedServer(origin, cid, tok);
-        EnsureWorker(new PairedServerEntry { ApiOrigin = origin, ClientId = cid, Token = tok }, forceRestart: true);
+        _activeSource = entry;
+        EnsureWorker(entry, forceRestart: forceRestart);
     }
 
     public void MaybePairFromCommand(BridgeMessage command)
@@ -76,7 +78,7 @@ internal sealed class ServerRelayClient : IDisposable
             !string.IsNullOrWhiteSpace(command.ClientId) &&
             !string.IsNullOrWhiteSpace(token))
         {
-            PairAndConnect(command.ApiOrigin!, command.ClientId!, token!);
+            PairAndConnect(command.ApiOrigin!, command.ClientId!, token!, forceRestart: false);
         }
     }
 
@@ -89,12 +91,13 @@ internal sealed class ServerRelayClient : IDisposable
         {
             if (_workers.TryGetValue(key, out var existing))
             {
-                if (!forceRestart) return;
-                existing.Cancel();
-                existing.Dispose();
+                if (!forceRestart && string.Equals(existing.Token, entry.Token, StringComparison.Ordinal))
+                    return;
+                existing.Cts.Cancel();
+                existing.Cts.Dispose();
             }
             cts = new CancellationTokenSource();
-            _workers[key] = cts;
+            _workers[key] = (cts, entry.Token);
         }
         StatusChanged?.Invoke();
         _ = Task.Run(() => RunWorkerLoopAsync(entry, cts.Token));
@@ -131,7 +134,9 @@ internal sealed class ServerRelayClient : IDisposable
 
                 while (!ct.IsCancellationRequested && !_disposed)
                 {
-                    var line = await reader.ReadLineAsync(ct);
+                    using var lineTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    lineTimeout.CancelAfter(TimeSpan.FromSeconds(45));
+                    var line = await reader.ReadLineAsync(lineTimeout.Token);
                     if (line == null) break;
                     if (line.Length == 0)
                     {
@@ -153,7 +158,7 @@ internal sealed class ServerRelayClient : IDisposable
                     }
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested || _disposed)
             {
                 return;
             }
@@ -256,9 +261,9 @@ internal sealed class ServerRelayClient : IDisposable
         _stateTimer.Dispose();
         lock (_lock)
         {
-            foreach (var cts in _workers.Values)
+            foreach (var entry in _workers.Values)
             {
-                try { cts.Cancel(); cts.Dispose(); } catch { }
+                try { entry.Cts.Cancel(); entry.Cts.Dispose(); } catch { }
             }
             _workers.Clear();
         }
