@@ -801,7 +801,12 @@ internal sealed class CinemaOverlayForm : Form
                     var rw = Math.Max(4f, (float)(_scrubberRect.Width * (er - sr)));
                     var isIntro = chap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase);
                     var isCommercial = chap.Type.Equals("commercial", StringComparison.OrdinalIgnoreCase);
-                    var cColor = isIntro ? PlayerTheme.IntroRegion : (isCommercial ? PlayerTheme.CommercialRegion : PlayerTheme.CreditsRegion);
+                    var isPreview = chap.Type.Equals("preview", StringComparison.OrdinalIgnoreCase);
+                    var cColor = isIntro
+                        ? PlayerTheme.IntroRegion
+                        : (isCommercial
+                            ? PlayerTheme.CommercialRegion
+                            : (isPreview ? PlayerTheme.PreviewRegion : PlayerTheme.CreditsRegion));
                     using var cb = new SolidBrush(cColor);
                     using var cp = CreatePillPath(chapX, trackY, rw, trackH);
                     g.FillPath(cb, cp);

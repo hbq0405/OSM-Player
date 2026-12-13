@@ -1075,6 +1075,9 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private static string ChapterSkipKey(ChapterRegion chap) =>
         $"{chap.Type}:{(long)Math.Round(chap.Start)}:{(long)Math.Round(chap.End)}";
 
+    private static string OutroTargetLabel(ChapterRegion? chap) =>
+        chap != null && chap.Type.Equals("preview", StringComparison.OrdinalIgnoreCase) ? "下集预告" : "片尾";
+
     private ChapterRegion? ActiveChapterAt(double position, double duration)
     {
         if (duration <= 0 || _chapters.Count == 0) return null;
@@ -1087,17 +1090,17 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private void SkipActiveChapter()
     {
         if (_mpv == null) return;
+        var dur = _mpv.Duration > 0 ? _mpv.Duration : _fallbackDuration;
+        var chap = ActiveChapterAt(_mpv.CurrentTime, dur);
         if (_skipMode == 1 && _outroCountdownSeconds > 0)
         {
             _outroSkipCancelled = true;
             CancelOutroCountdown();
-            _mpv.ShowOsd("已取消自动跳过片尾");
+            _mpv.ShowOsd($"已取消自动跳过{OutroTargetLabel(chap)}");
             PushOverlayState();
             return;
         }
 
-        var dur = _mpv.Duration > 0 ? _mpv.Duration : _fallbackDuration;
-        var chap = ActiveChapterAt(_mpv.CurrentTime, dur);
         if (chap == null) return;
         CancelOutroCountdown();
         if (chap.Type.Equals("intro", StringComparison.OrdinalIgnoreCase) && chap.End < dur)
@@ -1116,7 +1119,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         else
         {
             _outroAutoSkipped = true;
-            _mpv.ShowOsd("已跳过片尾");
+            _mpv.ShowOsd($"已跳过{OutroTargetLabel(chap)}");
             OnPlaybackEnded(fromOutroSkip: true);
         }
     }
@@ -1542,7 +1545,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 {
                     _outroAutoSkipped = true;
                     CancelOutroCountdown();
-                    _mpv.ShowOsd("已自动跳过片尾");
+                    _mpv.ShowOsd($"已自动跳过{OutroTargetLabel(activeChap)}");
                     OnPlaybackEnded(fromOutroSkip: true);
                 }
             }
@@ -1588,10 +1591,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 ? "跳过片头"
                 : activeChap.Type.Equals("commercial", StringComparison.OrdinalIgnoreCase)
                     ? "跳过广告"
-                    : "跳过片尾";
+                    : $"跳过{OutroTargetLabel(activeChap)}";
         }
         else if (activeChap != null && _skipMode == 1 && _outroCountdownSeconds > 0)
-            skipLabel = $"即将跳过片尾 {_outroCountdownSeconds} · 取消";
+            skipLabel = $"即将跳过{OutroTargetLabel(activeChap)} {_outroCountdownSeconds} · 取消";
 
         var showUpdate = !string.IsNullOrWhiteSpace(_availableUpdateTag) &&
                          !string.Equals(_dismissedUpdateTag, _availableUpdateTag, StringComparison.OrdinalIgnoreCase);

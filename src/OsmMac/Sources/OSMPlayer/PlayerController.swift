@@ -358,13 +358,14 @@ final class PlayerController {
             let start = outroCountdownStart ?? Date()
             outroCountdownStart = start
             let left = Int((5 - Date().timeIntervalSince(start)).rounded(.up))
+            let target = outroTargetLabel(chap)
             if left <= 0 {
                 outroAutoSkipped = true
                 outroCountdownStart = nil
-                mpv?.showText("已自动跳过片尾")
+                mpv?.showText("已自动跳过\(target)")
                 onPlaybackEnded(fromOutroSkip: true)
             } else {
-                mpv?.showText("\(left) 秒后跳过片尾（Enter 取消）", ms: 700)
+                mpv?.showText("即将跳过\(target) \(left)（Enter 取消）", ms: 700)
             }
         }
     }
@@ -378,6 +379,10 @@ final class PlayerController {
         "\(chap.type.lowercased()):\(Int(chap.start.rounded())):\(Int(chap.end.rounded()))"
     }
 
+    private func outroTargetLabel(_ chap: ChapterRegion?) -> String {
+        chap?.type.lowercased() == "preview" ? "下集预告" : "片尾"
+    }
+
     private func activeChapter(at pos: Double) -> ChapterRegion? {
         let dur = effectiveDuration
         guard dur > 0 else { return nil }
@@ -388,13 +393,14 @@ final class PlayerController {
     }
 
     private func skipActiveChapter() {
+        let chap = activeChapter(at: timePos)
         if active?.skipMode == 1 && outroCountdownStart != nil {
             outroSkipCancelled = true
             outroCountdownStart = nil
-            mpv?.showText("已取消自动跳过片尾")
+            mpv?.showText("已取消自动跳过\(outroTargetLabel(chap))")
             return
         }
-        guard let chap = activeChapter(at: timePos) else { return }
+        guard let chap else { return }
         outroCountdownStart = nil
         let chapType = chap.type.lowercased()
         if chapType == "intro" && chap.end < effectiveDuration {
@@ -408,7 +414,7 @@ final class PlayerController {
             mpv?.showText("已跳过广告")
         } else {
             outroAutoSkipped = true
-            mpv?.showText("已跳过片尾")
+            mpv?.showText("已跳过\(outroTargetLabel(chap))")
             onPlaybackEnded(fromOutroSkip: true)
         }
     }
