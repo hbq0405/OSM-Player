@@ -157,6 +157,9 @@ final class PlayerController {
                 active?.title = title
                 mpv?.set("force-media-title", title)
             }
+            if let chapters = command.chapters {
+                active?.chapters = chapters.filter { $0.end > $0.start }
+            }
             active?.hasPrev = command.hasPrev ?? false
             active?.hasNext = command.hasNext ?? false
         default:

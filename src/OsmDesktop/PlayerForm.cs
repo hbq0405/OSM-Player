@@ -858,6 +858,8 @@ internal sealed class PlayerForm : Form, IMessageFilter
                     ApplyAccentColor(command.AccentColor);
                 if (!string.IsNullOrWhiteSpace(command.LogoUrl))
                     UpdateTitleLogo(command.LogoUrl, command.KeepTitleText ?? _keepTitleText, command.Token ?? _activePlay?.Token);
+                if (command.Chapters != null)
+                    _chapters = command.Chapters.Where(c => c.End > c.Start).ToList();
                 _hasPrev = command.HasPrev;
                 _hasNext = command.HasNext;
                 PushOverlayState();
