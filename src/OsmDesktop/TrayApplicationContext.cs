@@ -422,7 +422,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             if (maxTime >= 0.8 && videoW > 0 && audioCh > 0 && linkedReady)
             {
                 visible = _player.Visible;
-                topMost = _player.TopMost;
+                topMost = _player.TopMost && Win32WindowEffects.IsNativeTopMost(_player.Handle);
                 videoSourceAspect = engine?.DisplayAspectRatio ?? ((double)videoW / videoH);
                 var scr = Screen.FromControl(_player).Bounds;
 

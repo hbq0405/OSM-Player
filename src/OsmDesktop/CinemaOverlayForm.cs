@@ -127,7 +127,6 @@ internal sealed class CinemaOverlayForm : Form
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
-        TopMost = true;
 
         _frameTimer = new System.Windows.Forms.Timer { Interval = 33 };
         _frameTimer.Tick += (_, _) => OnFrameTick();
@@ -213,15 +212,19 @@ internal sealed class CinemaOverlayForm : Form
     {
         var sizeChanged = screenBounds.Width != _hostBounds.Width || screenBounds.Height != _hostBounds.Height;
         var posChanged = screenBounds.X != _hostBounds.X || screenBounds.Y != _hostBounds.Y;
+        var wasVisible = Visible;
+        var wantTopMost = owner.TopMost;
         _hostBounds = screenBounds;
         _targetAlpha = 1f;
-        if (!Visible)
+        if (!wasVisible)
         {
             _dirty = true;
             _lastFrameStamp = Stopwatch.GetTimestamp();
+            if (TopMost != wantTopMost) TopMost = wantTopMost;
             Show(owner);
         }
-        if (!TopMost) TopMost = true;
+        if (!wasVisible || TopMost != wantTopMost || (IsHandleCreated && Win32WindowEffects.IsNativeTopMost(Handle) != wantTopMost))
+            Win32WindowEffects.ApplyTopMost(this, wantTopMost);
         if (!_frameTimer.Enabled) _frameTimer.Start();
         if (sizeChanged || _dirty || _fadeAlpha < 0.99f)
         {

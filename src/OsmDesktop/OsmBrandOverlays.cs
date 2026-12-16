@@ -161,7 +161,6 @@ internal abstract class LayeredOverlayForm : Form
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
-        TopMost = true;
     }
 
     protected override CreateParams CreateParams
@@ -280,12 +279,16 @@ internal sealed class BufferingOverlayForm : LayeredOverlayForm
         _message = message;
         _anchorScreenBounds = videoScreenBounds;
         _compact = compact;
-        if (!Visible)
+        var wasVisible = Visible;
+        var wantTopMost = owner.TopMost;
+        if (!wasVisible)
         {
             _lastStamp = Stopwatch.GetTimestamp();
+            if (TopMost != wantTopMost) TopMost = wantTopMost;
             Show(owner);
         }
-        TopMost = true;
+        if (!wasVisible || TopMost != wantTopMost || (IsHandleCreated && Win32WindowEffects.IsNativeTopMost(Handle) != wantTopMost))
+            Win32WindowEffects.ApplyTopMost(this, wantTopMost);
         RenderFrame();
         if (!_animTimer.Enabled) _animTimer.Start();
     }
@@ -415,12 +418,16 @@ internal sealed class FullscreenHeaderOverlayForm : LayeredOverlayForm
     {
         _screenBounds = screenBounds;
         _reelRunning = reelRunning;
-        if (!Visible)
+        var wasVisible = Visible;
+        var wantTopMost = owner.TopMost;
+        if (!wasVisible)
         {
             _lastStamp = Stopwatch.GetTimestamp();
+            if (TopMost != wantTopMost) TopMost = wantTopMost;
             Show(owner);
         }
-        TopMost = true;
+        if (!wasVisible || TopMost != wantTopMost || (IsHandleCreated && Win32WindowEffects.IsNativeTopMost(Handle) != wantTopMost))
+            Win32WindowEffects.ApplyTopMost(this, wantTopMost);
         RenderFrame();
         if (!_animTimer.Enabled) _animTimer.Start();
     }

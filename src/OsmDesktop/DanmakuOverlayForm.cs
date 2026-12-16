@@ -45,6 +45,7 @@ internal sealed class DanmakuOverlayForm : Form
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
     private const uint SwpShowWindow = 0x0040;
+    private const uint SwpNoOwnerZOrder = 0x0200;
     private static readonly nint HwndTop = 0;
 
     private const double BaseLifeMs = 8500.0;
@@ -156,7 +157,8 @@ internal sealed class DanmakuOverlayForm : Form
         var wasVisible = Visible;
         var sizeChanged = videoScreenBounds.Width != _hostBounds.Width || videoScreenBounds.Height != _hostBounds.Height;
         var posChanged = videoScreenBounds.X != _hostBounds.X || videoScreenBounds.Y != _hostBounds.Y;
-        var topMostChanged = TopMost != owner.TopMost;
+        var wantTopMost = owner.TopMost;
+        var topMostChanged = TopMost != wantTopMost || (IsHandleCreated && Win32WindowEffects.IsNativeTopMost(Handle) != wantTopMost);
 
         _hostBounds = videoScreenBounds;
         _targetWidth = videoScreenBounds.Width;
@@ -165,11 +167,12 @@ internal sealed class DanmakuOverlayForm : Form
         if (!wasVisible)
         {
             Bounds = videoScreenBounds;
+            if (TopMost != wantTopMost) TopMost = wantTopMost;
             Show(owner);
         }
 
-        if (topMostChanged)
-            TopMost = owner.TopMost;
+        if (!wasVisible || topMostChanged)
+            Win32WindowEffects.ApplyTopMost(this, wantTopMost);
 
         if (wasVisible && !sizeChanged && !topMostChanged)
         {
@@ -198,7 +201,7 @@ internal sealed class DanmakuOverlayForm : Form
         var sameBandAbove = aboveForm != null && !aboveForm.IsDisposed && aboveForm.Visible &&
                             aboveForm.IsHandleCreated && aboveForm.TopMost == TopMost;
         var insertAfter = sameBandAbove ? aboveForm!.Handle : HwndTop;
-        var flags = SwpNoActivate | SwpShowWindow;
+        var flags = SwpNoActivate | SwpShowWindow | SwpNoOwnerZOrder;
         if (aboveForm != null && !aboveForm.IsDisposed && aboveForm.Visible && aboveForm.TopMost && !TopMost)
             flags |= SwpNoZOrder;
 

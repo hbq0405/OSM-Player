@@ -54,7 +54,6 @@ internal sealed class BlurayMenuForm : Form
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
-        TopMost = true;
         BackColor = Color.FromArgb(18, 22, 26);
         ForeColor = Color.White;
         Opacity = 0.96;
@@ -243,16 +242,17 @@ internal sealed class BlurayMenuForm : Form
         var y = Math.Clamp(hostBounds.Bottom - menuH - 96, work.Top + 8, Math.Max(work.Top + 8, work.Bottom - menuH - 8));
         Location = new Point(x, y);
 
+        var wantTopMost = owner.TopMost;
         if (!Visible)
         {
-            TopMost = true;
+            if (TopMost != wantTopMost) TopMost = wantTopMost;
             Show(owner);
         }
         else
         {
-            TopMost = true;
             BringToFront();
         }
+        Win32WindowEffects.ApplyTopMost(this, wantTopMost);
     }
 
     public void RefreshLiveState(BlurayPlaylist? activePlaylist, double currentPosition)

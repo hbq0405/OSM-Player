@@ -11,11 +11,44 @@ internal static class Win32WindowEffects
     private const int DwmwcpDoNotRound = 1;
     private const int DwmwcpRound = 2;
 
+    private const int GwlExStyle = -20;
+    private const long WsExTopMost = 0x00000008;
+
     private static readonly nint HwndTopMost = new(-1);
     private static readonly nint HwndNoTopMost = new(-2);
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoMove = 0x0002;
+    private const uint SwpNoActivate = 0x0010;
     private const uint SwpFrameChanged = 0x0020;
     private const uint SwpShowWindow = 0x0040;
-    private const uint SwpNoActivate = 0x0010;
+    private const uint SwpNoOwnerZOrder = 0x0200;
+
+    public static bool IsNativeTopMost(nint hwnd)
+    {
+        if (hwnd == 0) return false;
+        var exStyle = nint.Size == 8 ? GetWindowLongPtrW(hwnd, GwlExStyle) : new nint(GetWindowLongW(hwnd, GwlExStyle));
+        return (exStyle.ToInt64() & WsExTopMost) != 0;
+    }
+
+    public static void ApplyTopMost(Form form, bool topMost)
+    {
+        if (form.IsDisposed) return;
+        if (form.TopMost != topMost)
+            form.TopMost = topMost;
+        if (!form.IsHandleCreated) return;
+
+        var hwnd = form.Handle;
+        // WinForms forms with ShowInTaskbar=false are owned by a hidden non-topmost ParkingWindow/OwnerWindow.
+        // Without SWP_NOOWNERZORDER, SetWindowPos(HWND_TOPMOST) from a background process can return true
+        // while silently failing to set WS_EX_TOPMOST (causing fake topmost after Windows startup).
+        const uint flags = SwpNoMove | SwpNoSize | SwpNoActivate | SwpNoOwnerZOrder;
+        SetWindowPos(hwnd, topMost ? HwndTopMost : HwndNoTopMost, 0, 0, 0, 0, flags);
+        if (topMost && !IsNativeTopMost(hwnd))
+        {
+            SetWindowPos(hwnd, HwndNoTopMost, 0, 0, 0, 0, flags);
+            SetWindowPos(hwnd, HwndTopMost, 0, 0, 0, 0, flags);
+        }
+    }
 
     public static void SetRoundedCorners(nint hwnd, bool rounded)
     {
@@ -33,14 +66,14 @@ internal static class Win32WindowEffects
     {
         SetRoundedCorners(hwnd, false);
         SetWindowPos(hwnd, HwndTopMost, screenBounds.X, screenBounds.Y, screenBounds.Width, screenBounds.Height,
-            SwpFrameChanged | SwpShowWindow);
+            SwpFrameChanged | SwpShowWindow | SwpNoOwnerZOrder);
         SetForegroundWindow(hwnd);
     }
 
     public static void ApplyFloatingBounds(nint hwnd, Rectangle bounds, bool topMost, bool activate = false)
     {
         SetRoundedCorners(hwnd, true);
-        var flags = SwpFrameChanged | SwpShowWindow | (activate ? 0u : SwpNoActivate);
+        var flags = SwpFrameChanged | SwpShowWindow | SwpNoOwnerZOrder | (activate ? 0u : SwpNoActivate);
         SetWindowPos(hwnd, topMost ? HwndTopMost : HwndNoTopMost, bounds.X, bounds.Y, bounds.Width, bounds.Height, flags);
     }
 
@@ -55,6 +88,12 @@ internal static class Win32WindowEffects
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(nint hWnd);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern nint GetWindowLongPtrW(nint hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLongW(nint hWnd, int nIndex);
 }
 
 internal static class PlayerTheme

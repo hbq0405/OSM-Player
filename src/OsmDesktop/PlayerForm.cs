@@ -141,6 +141,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         Text = "OSM 硬解浮窗";
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
+        TopMost = _pinnedTopMost;
         StartPosition = FormStartPosition.Manual;
         BackColor = Color.Black;
         ForeColor = PlayerTheme.TextPrimary;
@@ -325,6 +326,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
     {
         base.OnHandleCreated(e);
         Win32WindowEffects.SetRoundedCorners(Handle, !_isFullscreen);
+        Win32WindowEffects.ApplyTopMost(this, EffectiveTopMost);
     }
 
     protected override void OnLocationChanged(EventArgs e)
@@ -354,6 +356,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         {
             ShowInTaskbar = false;
             Win32WindowEffects.SetRoundedCorners(Handle, true);
+            ApplyWindowTopMost(EffectiveTopMost);
         }
 
         CenterOverlay();
@@ -741,18 +744,21 @@ internal sealed class PlayerForm : Form, IMessageFilter
                 WindowState = FormWindowState.Normal;
                 Bounds = screen.Bounds;
                 Show();
+                ApplyWindowTopMost(true);
                 Win32WindowEffects.ApplyTrueFullscreen(Handle, screen.Bounds);
             }
             else
             {
                 TopMost = _pinnedTopMost;
                 Show();
+                ApplyWindowTopMost(_pinnedTopMost);
                 Win32WindowEffects.SetRoundedCorners(Handle, !_isFullscreen);
             }
         }
         else if (!_isFullscreen)
         {
-            TopMost = _pinnedTopMost;
+            ApplyWindowTopMost(_pinnedTopMost);
+            SyncChildOverlaysTopMost();
             if (shouldStartFullscreen)
                 SetFullscreen(true);
         }
@@ -934,7 +940,7 @@ internal sealed class PlayerForm : Form, IMessageFilter
         if (_isFullscreen)
         {
             _isFullscreen = false;
-            TopMost = _pinnedTopMost;
+            ApplyWindowTopMost(_pinnedTopMost);
             var target = _savedFloatingBounds.Width >= MinimumSize.Width && _savedFloatingBounds.Height >= MinimumSize.Height
                 ? _savedFloatingBounds
                 : ComputeFloatingBounds(resetCorner: false);
@@ -984,25 +990,28 @@ internal sealed class PlayerForm : Form, IMessageFilter
             _savedFloatingBounds = Bounds;
             var screen = Screen.FromControl(this);
             ShowInTaskbar = false;
-            TopMost = true;
+            ApplyWindowTopMost(true);
             WindowState = FormWindowState.Normal;
             Win32WindowEffects.ApplyTrueFullscreen(Handle, screen.Bounds);
+            SyncChildOverlaysTopMost();
             PushOverlayState();
             WakeOverlay();
             if (_showDetails && _mpv != null)
             {
                 _detailsForm.UpdateDetails(_mpv, screen.Bounds, _linkedAudio);
                 if (!_detailsForm.Visible) _detailsForm.Show(this);
+                Win32WindowEffects.ApplyTopMost(_detailsForm, EffectiveTopMost);
             }
         }
         else
         {
             SetFullscreenCursorHidden(false);
-            TopMost = _pinnedTopMost;
+            ApplyWindowTopMost(_pinnedTopMost);
             var target = _savedFloatingBounds.Width >= MinimumSize.Width && _savedFloatingBounds.Height >= MinimumSize.Height
                 ? _savedFloatingBounds
                 : ComputeFloatingBounds(resetCorner: false);
             Win32WindowEffects.ApplyFloatingBounds(Handle, target, _pinnedTopMost, activate: true);
+            SyncChildOverlaysTopMost();
             PushOverlayState();
             WakeOverlay();
             if (_showDetails && _mpv != null)
@@ -1407,8 +1416,10 @@ internal sealed class PlayerForm : Form, IMessageFilter
         }
         var anchor = _isFullscreen ? Screen.FromControl(this).Bounds : Bounds;
         _detailsForm.UpdateDetails(_mpv, anchor, _linkedAudio);
-        _detailsForm.TopMost = true;
+        var wantTopMost = EffectiveTopMost;
+        if (_detailsForm.TopMost != wantTopMost) _detailsForm.TopMost = wantTopMost;
         if (!_detailsForm.Visible) _detailsForm.Show(this);
+        Win32WindowEffects.ApplyTopMost(_detailsForm, wantTopMost);
     }
 
     private void EnsureMpv()
@@ -1508,6 +1519,13 @@ internal sealed class PlayerForm : Form, IMessageFilter
     private void RefreshUiTick()
     {
         if (_mpv == null || !Visible || WindowState == FormWindowState.Minimized) return;
+        var wantTopMost = EffectiveTopMost;
+        if (IsHandleCreated && (TopMost != wantTopMost || Win32WindowEffects.IsNativeTopMost(Handle) != wantTopMost))
+        {
+            ApplyWindowTopMost(wantTopMost);
+            SyncChildOverlaysTopMost();
+            SyncDanmakuOverlay();
+        }
         var dur = _mpv.Duration > 0 ? _mpv.Duration : _fallbackDuration;
         var pos = Math.Max(0, _mpv.CurrentTime);
 
@@ -1673,12 +1691,33 @@ internal sealed class PlayerForm : Form, IMessageFilter
         _mpv.ShowOsd(_masterMuted ? "已静音" : $"音量 {_masterVolume:0}%");
     }
 
+    private bool EffectiveTopMost => _isFullscreen || _pinnedTopMost;
+
+    private void ApplyWindowTopMost(bool topMost)
+    {
+        Win32WindowEffects.ApplyTopMost(this, topMost);
+    }
+
+    private void SyncChildOverlaysTopMost()
+    {
+        var wantTopMost = EffectiveTopMost;
+        if (_bufferingOverlay != null && !_bufferingOverlay.IsDisposed && _bufferingOverlay.Visible)
+            Win32WindowEffects.ApplyTopMost(_bufferingOverlay, wantTopMost);
+        if (_overlay != null && !_overlay.IsDisposed && _overlay.Visible)
+            Win32WindowEffects.ApplyTopMost(_overlay, wantTopMost);
+        if (_detailsForm != null && !_detailsForm.IsDisposed && _detailsForm.Visible)
+            Win32WindowEffects.ApplyTopMost(_detailsForm, wantTopMost);
+        if (_blurayMenuForm != null && !_blurayMenuForm.IsDisposed && _blurayMenuForm.Visible)
+            Win32WindowEffects.ApplyTopMost(_blurayMenuForm, wantTopMost);
+    }
+
     private void TogglePin()
     {
         _pinnedTopMost = !_pinnedTopMost;
         _settings.PinnedTopMost = _pinnedTopMost;
         _settings.Save();
-        if (!_isFullscreen) TopMost = _pinnedTopMost;
+        if (!_isFullscreen) ApplyWindowTopMost(_pinnedTopMost);
+        SyncChildOverlaysTopMost();
         SyncDanmakuOverlay();
         PushOverlayState();
         _mpv?.ShowOsd(_pinnedTopMost ? "已开启窗口置顶" : "已取消窗口置顶");
