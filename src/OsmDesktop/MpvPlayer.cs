@@ -14,6 +14,8 @@ internal sealed class MpvPlayer : IDisposable
     private nint _handle;
     private Thread? _eventThread;
     private MpvBlurayStreamRegistry? _blurayStreams;
+    private MpvHttpStreamRegistry? _httpStreams;
+    private string? _lastHttpSpecId;
     private volatile bool _disposing;
 
     public double CurrentTime { get; private set; }
@@ -152,6 +154,10 @@ internal sealed class MpvPlayer : IDisposable
 
         Volume = Math.Clamp(initialVolume, 0, 150);
 
+        _httpStreams = new MpvHttpStreamRegistry(allowInsecureTls);
+        var httpRc = _httpStreams.RegisterOn(_handle);
+        Log($"mpv_stream_cb_add_ro(osmhttp)={httpRc}");
+
         if (!audioOnly)
         {
             _blurayStreams = new MpvBlurayStreamRegistry();
@@ -253,7 +259,8 @@ internal sealed class MpvPlayer : IDisposable
             CacheSpeedBytesPerSec = 0;
             AudioChannels = 0;
 
-            CommandAsyncLocked("set", "user-agent", string.IsNullOrWhiteSpace(userAgent) ? DefaultUserAgent : userAgent.Trim());
+            var effectiveUa = string.IsNullOrWhiteSpace(userAgent) ? DefaultUserAgent : userAgent.Trim();
+            CommandAsyncLocked("set", "user-agent", effectiveUa);
 
             if (headers is { Count: > 0 })
             {
@@ -275,8 +282,17 @@ internal sealed class MpvPlayer : IDisposable
                 CommandAsyncLocked("set", "speed", speed.Value.ToString("0.###", CultureInfo.InvariantCulture));
             }
 
-            Log($"Load gen={gen} url={url}");
-            CommandAsyncLocked((ulong)gen, "loadfile", url, "replace");
+            _httpStreams?.CancelSpec(_lastHttpSpecId);
+            _lastHttpSpecId = null;
+            var targetUrl = url;
+            if (_httpStreams != null && MpvHttpStreamRegistry.ShouldWrapUrl(url))
+            {
+                targetUrl = _httpStreams.RegisterUrl(url, headers, effectiveUa, out var specId);
+                _lastHttpSpecId = specId;
+            }
+
+            Log($"Load gen={gen} url={url} target={targetUrl}");
+            CommandAsyncLocked((ulong)gen, "loadfile", targetUrl, "replace");
             CommandAsyncLocked("set", "pause", "no");
             Log("Load CommandAsyncLocked returned");
         }
@@ -298,6 +314,8 @@ internal sealed class MpvPlayer : IDisposable
             Seeking = false;
             Buffering = false;
             Paused = true;
+            _httpStreams?.CancelSpec(_lastHttpSpecId);
+            _lastHttpSpecId = null;
             CommandAsyncLocked("stop");
         }
         StateChanged?.Invoke();
@@ -892,5 +910,7 @@ internal sealed class MpvPlayer : IDisposable
         }
         _blurayStreams?.Dispose();
         _blurayStreams = null;
+        _httpStreams?.Dispose();
+        _httpStreams = null;
     }
 }
