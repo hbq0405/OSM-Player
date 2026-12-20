@@ -180,8 +180,8 @@ internal sealed class MpvHttpStreamRegistry : IDisposable
 
     private void PruneOldSpecs()
     {
-        if (_specs.Count <= 12) return;
-        var oldest = _specs.Values.OrderBy(s => s.CreatedStamp).Take(_specs.Count - 8).ToList();
+        if (_specs.Count <= 64) return;
+        var oldest = _specs.Values.OrderBy(s => s.CreatedStamp).Take(_specs.Count - 32).ToList();
         foreach (var item in oldest)
         {
             if (_specs.TryRemove(item.Id, out var removed))

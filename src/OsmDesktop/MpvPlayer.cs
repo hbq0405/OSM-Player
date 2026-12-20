@@ -15,7 +15,9 @@ internal sealed class MpvPlayer : IDisposable
     private Thread? _eventThread;
     private MpvBlurayStreamRegistry? _blurayStreams;
     private MpvHttpStreamRegistry? _httpStreams;
-    private string? _lastHttpSpecId;
+    private readonly List<string> _activeHttpSpecIds = new();
+    private Dictionary<string, string>? _lastHeaders;
+    private string _lastUserAgent = DefaultUserAgent;
     private volatile bool _disposing;
 
     public double CurrentTime { get; private set; }
@@ -131,10 +133,12 @@ internal sealed class MpvPlayer : IDisposable
         SetOption("demuxer-max-back-bytes", audioOnly ? "64MiB" : "64MiB");
         // The pinned mpv enables curl by default. Its established reads have no
         // timeout and ignore stream-lavf-o, leaving a stalled response buffering
-        // indefinitely. Use lavf so the timeout and reconnect policy below apply.
+        // indefinitely. Use lavf for non-wrapped streams, and omit reconnect_streamed
+        // because ffmpeg treats clean EOF on chunked 200 responses (e.g. Web.vtt)
+        // as an error and loops reconnecting forever.
         SetOption("curl-enabled", "no");
         SetOption("network-timeout", "20");
-        SetOption("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2");
+        SetOption("stream-lavf-o", "reconnect=1,reconnect_delay_max=2");
         SetOption("audio-channels", "auto-safe");
         SetOption("tls-verify", allowInsecureTls ? "no" : "yes");
         SetOption("volume", Math.Clamp(initialVolume, 0, 150).ToString("0", CultureInfo.InvariantCulture));
@@ -260,6 +264,10 @@ internal sealed class MpvPlayer : IDisposable
             AudioChannels = 0;
 
             var effectiveUa = string.IsNullOrWhiteSpace(userAgent) ? DefaultUserAgent : userAgent.Trim();
+            _lastUserAgent = effectiveUa;
+            _lastHeaders = headers is { Count: > 0 }
+                ? new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase)
+                : null;
             CommandAsyncLocked("set", "user-agent", effectiveUa);
 
             if (headers is { Count: > 0 })
@@ -282,13 +290,12 @@ internal sealed class MpvPlayer : IDisposable
                 CommandAsyncLocked("set", "speed", speed.Value.ToString("0.###", CultureInfo.InvariantCulture));
             }
 
-            _httpStreams?.CancelSpec(_lastHttpSpecId);
-            _lastHttpSpecId = null;
+            CancelActiveHttpSpecsLocked();
             var targetUrl = url;
             if (_httpStreams != null && MpvHttpStreamRegistry.ShouldWrapUrl(url))
             {
                 targetUrl = _httpStreams.RegisterUrl(url, headers, effectiveUa, out var specId);
-                _lastHttpSpecId = specId;
+                _activeHttpSpecIds.Add(specId);
             }
 
             Log($"Load gen={gen} url={url} target={targetUrl}");
@@ -314,8 +321,7 @@ internal sealed class MpvPlayer : IDisposable
             Seeking = false;
             Buffering = false;
             Paused = true;
-            _httpStreams?.CancelSpec(_lastHttpSpecId);
-            _lastHttpSpecId = null;
+            CancelActiveHttpSpecsLocked();
             CommandAsyncLocked("stop");
         }
         StateChanged?.Invoke();
@@ -483,14 +489,30 @@ internal sealed class MpvPlayer : IDisposable
         lock (_lock)
         {
             if (_handle == 0 || _disposing) return;
+            var targetUrl = url;
+            if (_httpStreams != null && MpvHttpStreamRegistry.ShouldWrapUrl(url))
+            {
+                targetUrl = _httpStreams.RegisterUrl(url, _lastHeaders, _lastUserAgent, out var specId);
+                _activeHttpSpecIds.Add(specId);
+            }
             CommandAsyncLocked(
                 "sub-add",
-                url,
-                select ? "select" : "cached",
+                targetUrl,
+                select ? "select" : "auto",
                 string.IsNullOrWhiteSpace(title) ? "外挂字幕" : title,
                 string.IsNullOrWhiteSpace(language) ? "" : language);
         }
         RefreshTracks();
+    }
+
+    private void CancelActiveHttpSpecsLocked()
+    {
+        if (_httpStreams != null)
+        {
+            foreach (var id in _activeHttpSpecIds)
+                _httpStreams.CancelSpec(id);
+        }
+        _activeHttpSpecIds.Clear();
     }
 
     public void ReloadSubtitleTrack(string? sid = null)
