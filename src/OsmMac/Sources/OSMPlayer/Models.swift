@@ -28,6 +28,7 @@ struct BridgeMessage: Codable {
     var audioOrdinal: Int?
     var subtitleOrdinal: Int?
     var externalSubtitles: [ExternalSubtitleItem]?
+    var subtitleTranslation: SubtitleTranslationPlan?
     var hasPrev: Bool?
     var hasNext: Bool?
     var fullscreen: Bool?
@@ -48,6 +49,16 @@ struct ExternalSubtitleItem: Codable {
     var language: String?
     var url: String?
     var selected: Bool?
+}
+
+struct SubtitleTranslationPlan: Codable {
+    var key: String?
+    var sourceIndex: Int?
+    var sourceOrdinal: Int?
+    var mode: String?
+    var target: String?
+    var isBitmap: Bool?
+    var label: String?
 }
 
 /// Same keys as the Windows player's PlayerSnapshot.

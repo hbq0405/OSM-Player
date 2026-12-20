@@ -8,6 +8,7 @@ final class PlayerController {
 
     private let settings: AppSettings
     private let reporter = SessionReporter()
+    private let subtitleTranslation = SubtitleTranslationController()
     private var mpv: MpvProcess?
     private(set) var active: BridgeMessage?
     private var fileLoaded = false
@@ -35,6 +36,7 @@ final class PlayerController {
     private var hwdec = ""
     private var videoCodec = ""
     private var audioCodec = ""
+    private var subDelay: Double = 0
 
     private lazy var inputConf: URL = {
         let url = AppSettings.directory.appendingPathComponent("input.conf")
@@ -67,6 +69,7 @@ final class PlayerController {
             "",
             "音轨\t$audio-tracks",
             "字幕\t$sub-tracks",
+            "切换实时字幕翻译\tscript-message osm-toggle-sub-translate",
             "倍速",
         ] + ["0.5", "0.75", "1", "1.25", "1.5", "2"].map { "\t\($0)x\tset speed \($0)\t\tchecked=speed == \($0)" } + [
             "",
@@ -125,6 +128,7 @@ final class PlayerController {
 
         mpv.command(["loadfile", command.url ?? "", "replace"])
         mpv.set("pause", false)
+        subtitleTranslation.attach(mpv: mpv, command: command)
         reporter.begin(command)
         startTimer()
         Log.write("play session=\(command.sessionId ?? "") item=\(command.itemId ?? "")")
@@ -170,6 +174,7 @@ final class PlayerController {
     func stopAndHide(notifyWeb: Bool) {
         let previous = active?.sessionId ?? ""
         if active != nil { reporter.stop(position: timePos, duration: effectiveDuration, completed: false) }
+        subtitleTranslation.reset()
         active = nil
         endedSessionId = ""
         fileLoaded = false
@@ -189,6 +194,7 @@ final class PlayerController {
 
     func shutdown() {
         if active != nil { reporter.stop(position: timePos, duration: effectiveDuration, completed: false) }
+        subtitleTranslation.reset()
         active = nil
         mpv?.onExit = nil
         mpv?.terminate()
@@ -246,6 +252,7 @@ final class PlayerController {
             onFileLoaded()
         case "end-file":
             if ev["reason"] as? String == "error", active != nil {
+                subtitleTranslation.setEnabled(false)
                 lastError = "播放失败：\(ev["file_error"] as? String ?? "未知错误")"
                 Log.write("end-file error: \(ev["file_error"] as? String ?? "")")
             }
@@ -272,6 +279,12 @@ final class PlayerController {
         case "hwdec-current": hwdec = data as? String ?? ""
         case "current-tracks/video/codec": videoCodec = data as? String ?? ""
         case "current-tracks/audio/codec": audioCodec = data as? String ?? ""
+        case "sub-delay": subDelay = data as? Double ?? 0
+        case "sid": subtitleTranslation.onSidChanged(SubtitleTranslationController.parseInt(data))
+        case "track-list":
+            if let list = data as? [[String: Any]] {
+                subtitleTranslation.onTrackListChanged(list)
+            }
         default: break
         }
     }
@@ -288,8 +301,15 @@ final class PlayerController {
             if selected { selectedExternal = true }
         }
         if !selectedExternal {
-            if let s = play.subtitleOrdinal, s >= 0 { mpv.set("sid", s + 1) } else { mpv.set("sid", "no") }
+            if subtitleTranslation.isActive {
+                mpv.set("sid", "no")
+            } else if let s = play.subtitleOrdinal, s >= 0 {
+                mpv.set("sid", s + 1)
+            } else {
+                mpv.set("sid", "no")
+            }
         }
+        subtitleTranslation.onFileLoaded(currentTimeSec: timePos > 0 ? timePos : (play.startTime ?? 0))
     }
 
     private func clientMessage(_ name: String) {
@@ -307,6 +327,8 @@ final class PlayerController {
             if play.hasPrev == true { onAction?("prev", sid) } else { mpv?.showText("已经是第一集") }
         case "osm-skip":
             skipActiveChapter()
+        case "osm-toggle-sub-translate":
+            subtitleTranslation.toggle()
         default:
             break
         }
@@ -340,6 +362,7 @@ final class PlayerController {
     private func tick() {
         guard active != nil else { return }
         reporter.tick(position: timePos, duration: effectiveDuration, paused: paused || !fileLoaded)
+        subtitleTranslation.onTick(currentTimeSec: timePos, subDelaySec: subDelay, seeking: seeking)
         guard let chap = activeChapter(at: timePos) else {
             outroCountdownStart = nil
             outroSkipCancelled = false

@@ -15,6 +15,7 @@ final class MpvProcess {
         "time-pos", "duration", "pause", "paused-for-cache", "seeking", "eof-reached",
         "volume", "speed", "fullscreen", "ontop", "hwdec-current",
         "current-tracks/video/codec", "current-tracks/audio/codec",
+        "sub-delay", "sid", "track-list",
     ]
 
     /// Bundled mpv first (OSM-Player.app/Contents/Resources/mpv.app), then common install paths.
@@ -52,7 +53,7 @@ final class MpvProcess {
             "--demuxer-max-back-bytes=64MiB",
             "--demuxer-readahead-secs=60",
             "--network-timeout=20",
-            "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=2",
+            "--stream-lavf-o=reconnect=1,reconnect_delay_max=2",
             "--tls-verify=no",
             "--volume-max=150",
             "--sub-auto=no",
