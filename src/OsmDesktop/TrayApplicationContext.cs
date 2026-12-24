@@ -162,11 +162,29 @@ internal sealed class TrayApplicationContext : ApplicationContext
             }
             UpdateTrayStatus();
 
+            // Layer 2: Background cleanup of historical update packages and leftover temp archives.
+            _ = CleanupOldUpdatePackagesOnStartupAsync();
+
             if (settings.AutoCheckUpdates)
             {
                 _updateCheckTimer.Start();
                 _ = CheckUpdateSilentlyAsync(initialDelayMs: 2000, allowRetry: true);
             }
+        }
+    }
+
+    private async Task CleanupOldUpdatePackagesOnStartupAsync()
+    {
+        try
+        {
+            // Short delay avoids blocking startup and lets apply-update.ps1 finish its own handoff cleanup first.
+            await Task.Delay(5000).ConfigureAwait(false);
+            if (_player.IsDisposed || _updating) return;
+            await Task.Run(() => _updater.CleanupOldUpdatePackages()).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Startup cleanup is strictly best-effort and must never affect the tray host.
         }
     }
 

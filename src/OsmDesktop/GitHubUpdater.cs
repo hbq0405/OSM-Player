@@ -23,6 +23,7 @@ internal sealed class GitHubUpdater : IDisposable
     private readonly AppSettings _settings;
     private readonly HttpClient _http;
     private readonly HttpClient _noRedirectHttp;
+    private volatile string? _activeWorkRoot;
 
     public static Version CurrentVersion =>
         Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 1, 0);
@@ -31,6 +32,7 @@ internal sealed class GitHubUpdater : IDisposable
     public bool LastCheckSucceeded { get; private set; }
     public DateTime LastCheckUtc { get; private set; } = DateTime.MinValue;
     public string? LastError { get; private set; }
+    internal string? ActiveWorkRoot => _activeWorkRoot;
 
     public GitHubUpdater(AppSettings settings)
     {
@@ -186,83 +188,215 @@ internal sealed class GitHubUpdater : IDisposable
 
     internal static bool TryParseNewerVersion(string tag, Version currentVersion, out Version remote)
     {
-        remote = new Version(0, 0, 0);
-        if (string.IsNullOrWhiteSpace(tag)) return false;
-        var normalized = tag.Trim().TrimStart('v', 'V').Split('-')[0];
-        if (!Version.TryParse(normalized, out var parsed)) return false;
-        var current = new Version(currentVersion.Major, currentVersion.Minor, Math.Max(0, currentVersion.Build));
-        remote = new Version(parsed.Major, parsed.Minor, Math.Max(0, parsed.Build));
+        if (!UpdatePackageCleaner.TryParseTagVersion(tag, out remote))
+            return false;
+        var current = UpdatePackageCleaner.NormalizeVersion(currentVersion);
         return remote > current;
     }
 
+    public UpdateCleanupResult CleanupOldUpdatePackages() =>
+        UpdatePackageCleaner.CleanupOldUpdatePackages(new UpdateCleanupOptions(
+            UpdatesRootDir: UpdatePackageCleaner.GetDefaultUpdatesRootDir(),
+            RunningBaseDir: AppContext.BaseDirectory,
+            CurrentVersion: CurrentVersion,
+            ActiveDownloadWorkRoot: _activeWorkRoot));
+
     public async Task<string> DownloadAndApplyUpdateAsync(UpdateReleaseInfo release, CancellationToken ct = default, bool launchSwapper = true)
     {
-        var workRoot = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "OSM-Player",
-            "updates",
-            release.TagName);
-        if (Directory.Exists(workRoot)) Directory.Delete(workRoot, true);
-        Directory.CreateDirectory(workRoot);
-
-        var zipPath = Path.Combine(workRoot, AssetZipName);
-        using (var dlClient = new HttpClient { Timeout = TimeSpan.FromMinutes(5) })
+        if (string.IsNullOrWhiteSpace(release.TagName) ||
+            release.TagName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            release.TagName is "." or "..")
         {
-            dlClient.DefaultRequestHeaders.UserAgent.ParseAdd($"OSM-Player/{CurrentVersion.ToString(3)}");
-            using (var res = await dlClient.GetAsync(release.ZipUrl, HttpCompletionOption.ResponseHeadersRead, ct))
-            {
-                res.EnsureSuccessStatusCode();
-                await using var src = await res.Content.ReadAsStreamAsync(ct);
-                await using var dst = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
-                await src.CopyToAsync(dst, ct);
-                await dst.FlushAsync(ct);
-            }
-
-            if (!string.IsNullOrWhiteSpace(release.Sha256Url))
-            {
-                var expectedRaw = (await dlClient.GetStringAsync(release.Sha256Url, ct)).Trim();
-                var expected = expectedRaw.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.ToLowerInvariant();
-                if (!string.IsNullOrEmpty(expected))
-                {
-                    await using var verifyStream = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
-                    var actual = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream, ct)).ToLowerInvariant();
-                    if (!actual.Equals(expected, StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException("更新包 SHA-256 校验失败，已取消更新。");
-                }
-            }
+            throw new InvalidOperationException($"非法的更新版本标签：{release.TagName}");
         }
 
-        var stageDir = Path.Combine(workRoot, "stage");
-        ZipFile.ExtractToDirectory(zipPath, stageDir, overwriteFiles: true);
+        var updatesRoot = UpdatePackageCleaner.NormalizePath(UpdatePackageCleaner.GetDefaultUpdatesRootDir());
+        var appDir = UpdatePackageCleaner.NormalizePath(AppContext.BaseDirectory);
+        var workRoot = UpdatePackageCleaner.NormalizePath(Path.Combine(updatesRoot, release.TagName));
 
-        var appDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
-        var exePath = Environment.ProcessPath ?? Path.Combine(appDir, "OSM-Player.exe");
-        var pid = Environment.ProcessId;
-        var scriptPath = Path.Combine(workRoot, "apply-update.ps1");
-        var errorLogPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "OSM-Player",
-            "updates",
-            "last-update-error.txt");
-        var needsElevation = !CanWriteDirectory(appDir);
+        if (!UpdatePackageCleaner.IsStrictDescendant(workRoot, updatesRoot) ||
+            UpdatePackageCleaner.OverlapsPath(workRoot, appDir))
+        {
+            throw new InvalidOperationException($"更新暂存目录路径不安全：{workRoot}");
+        }
+
+        _activeWorkRoot = workRoot;
+        FileStream? stagingLock = null;
+        var handoffReady = false;
+        try
+        {
+            Directory.CreateDirectory(updatesRoot);
+            if (Directory.Exists(workRoot))
+            {
+                if (!UpdatePackageCleaner.SafeDeleteStagingDirectory(workRoot, updatesRoot, appDir))
+                    throw new IOException($"无法安全清理旧暂存目录：{workRoot}");
+            }
+            Directory.CreateDirectory(workRoot);
+
+            var lockPath = Path.Combine(workRoot, UpdatePackageCleaner.StagingLockFileName);
+            stagingLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+            var zipPath = Path.Combine(workRoot, AssetZipName);
+            var zipTmpPath = zipPath + ".tmp";
+            using (var dlClient = new HttpClient { Timeout = TimeSpan.FromMinutes(5) })
+            {
+                dlClient.DefaultRequestHeaders.UserAgent.ParseAdd($"OSM-Player/{CurrentVersion.ToString(3)}");
+                using (var res = await dlClient.GetAsync(release.ZipUrl, HttpCompletionOption.ResponseHeadersRead, ct))
+                {
+                    res.EnsureSuccessStatusCode();
+                    await using var src = await res.Content.ReadAsStreamAsync(ct);
+                    await using var dst = new FileStream(zipTmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                    await src.CopyToAsync(dst, ct);
+                    await dst.FlushAsync(ct);
+                }
+
+                if (!string.IsNullOrWhiteSpace(release.Sha256Url))
+                {
+                    var expectedRaw = (await dlClient.GetStringAsync(release.Sha256Url, ct)).Trim();
+                    var expected = expectedRaw.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(expected))
+                    {
+                        await using var verifyStream = new FileStream(zipTmpPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+                        var actual = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream, ct)).ToLowerInvariant();
+                        if (!actual.Equals(expected, StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidOperationException("更新包 SHA-256 校验失败，已取消更新。");
+                    }
+                }
+            }
+
+            File.Move(zipTmpPath, zipPath, overwrite: true);
+
+            var stageDir = Path.Combine(workRoot, "stage");
+            ZipFile.ExtractToDirectory(zipPath, stageDir, overwriteFiles: true);
+
+            // Free the compressed archive immediately once extraction completes; swapper only reads stageDir.
+            try { File.Delete(zipPath); } catch { }
+
+            var exePath = Environment.ProcessPath ?? Path.Combine(appDir, "OSM-Player.exe");
+            var pid = Environment.ProcessId;
+            var scriptPath = Path.Combine(workRoot, "apply-update.ps1");
+            var errorLogPath = Path.Combine(updatesRoot, "last-update-error.txt");
+            var needsElevation = !CanWriteDirectory(appDir);
+
+            var script = BuildApplyUpdateScript(
+                waitPid: pid,
+                updatesRoot: updatesRoot,
+                workRoot: workRoot,
+                stageDir: stageDir,
+                zipPath: zipPath,
+                appDir: appDir,
+                exePath: exePath,
+                errorLogPath: errorLogPath,
+                needsElevation: needsElevation);
+
+            // Write UTF-8 with BOM so Windows PowerShell 5.1 handles non-ASCII paths cleanly.
+            await File.WriteAllTextAsync(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct);
+
+            // Release staging lock before handing off to the swapper script so swapper can clean workRoot cleanly.
+            stagingLock.Dispose();
+            stagingLock = null;
+            try { File.Delete(lockPath); } catch { }
+
+            if (launchSwapper)
+            {
+                var args = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"";
+                var psi = needsElevation
+                    ? new ProcessStartInfo
+                    {
+                        FileName = "powershell.exe",
+                        Arguments = args,
+                        UseShellExecute = true,
+                        Verb = "runas",
+                        WindowStyle = ProcessWindowStyle.Hidden
+                    }
+                    : new ProcessStartInfo
+                    {
+                        FileName = "powershell.exe",
+                        Arguments = args,
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    };
+                try
+                {
+                    Process.Start(psi);
+                }
+                catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+                {
+                    throw new InvalidOperationException("已取消管理员权限授权，无法写入当前受保护目录（建议放到非 Program Files 目录以实现无弹窗静默更新）。");
+                }
+            }
+
+            handoffReady = true;
+            return scriptPath;
+        }
+        finally
+        {
+            if (stagingLock != null)
+            {
+                try { stagingLock.Dispose(); } catch { }
+            }
+            if (!handoffReady)
+            {
+                // Clean up failed/cancelled staging directory immediately so broken downloads do not accumulate.
+                UpdatePackageCleaner.SafeDeleteStagingDirectory(workRoot, updatesRoot, appDir);
+            }
+            _activeWorkRoot = null;
+        }
+    }
+
+    internal static string BuildApplyUpdateScript(
+        int waitPid,
+        string updatesRoot,
+        string workRoot,
+        string stageDir,
+        string zipPath,
+        string appDir,
+        string exePath,
+        string errorLogPath,
+        bool needsElevation,
+        bool skipRelaunch = false)
+    {
+        var psUpdatesRoot = EscapePsSingleQuoted(UpdatePackageCleaner.NormalizePath(updatesRoot));
+        var psWorkRoot = EscapePsSingleQuoted(UpdatePackageCleaner.NormalizePath(workRoot));
+        var psStageDir = EscapePsSingleQuoted(UpdatePackageCleaner.NormalizePath(stageDir));
+        var psZipPath = EscapePsSingleQuoted(UpdatePackageCleaner.NormalizePath(zipPath));
+        var psAppDir = EscapePsSingleQuoted(UpdatePackageCleaner.NormalizePath(appDir));
+        var psExePath = EscapePsSingleQuoted(exePath);
+        var psErrorLogPath = EscapePsSingleQuoted(UpdatePackageCleaner.NormalizePath(errorLogPath));
 
         // When elevated via UAC, relaunch via explorer.exe so the restarted player runs at normal user integrity.
-        var relaunchCmd = needsElevation
-            ? $"Start-Process -FilePath \"explorer.exe\" -ArgumentList '\"{exePath}\"'"
-            : $"Start-Process -FilePath \"{exePath}\"";
+        var relaunchCmd = skipRelaunch
+            ? "# relaunch skipped (self-test)"
+            : needsElevation
+                ? "Start-Process -FilePath 'explorer.exe' -ArgumentList ('\"' + $exePath + '\"')"
+                : "Start-Process -FilePath $exePath";
 
-        var script = $$"""
+        var waitSection = waitPid > 0
+            ? $$"""
+                for ($i = 0; $i -lt 60; $i++) {
+                  if (-not (Get-Process -Id {{waitPid}} -ErrorAction SilentlyContinue)) { break }
+                  Start-Sleep -Milliseconds 250
+                }
+                Start-Sleep -Milliseconds 400
+                """
+            : "# no parent pid wait";
+
+        return $$"""
             $ErrorActionPreference = 'Stop'
-            for ($i = 0; $i -lt 60; $i++) {
-              if (-not (Get-Process -Id {{pid}} -ErrorAction SilentlyContinue)) { break }
-              Start-Sleep -Milliseconds 250
-            }
-            Start-Sleep -Milliseconds 400
+            $updatesRoot = '{{psUpdatesRoot}}'
+            $workRoot = '{{psWorkRoot}}'
+            $stageDir = '{{psStageDir}}'
+            $zipPath = '{{psZipPath}}'
+            $appDir = '{{psAppDir}}'
+            $exePath = '{{psExePath}}'
+            $errorLogPath = '{{psErrorLogPath}}'
+
+            {{waitSection}}
             $copied = $false
             $lastErr = ''
             for ($attempt = 0; $attempt -lt 12; $attempt++) {
               try {
-                Copy-Item -Path "{{stageDir}}\*" -Destination "{{appDir}}" -Recurse -Force
+                Copy-Item -Path (Join-Path $stageDir '*') -Destination $appDir -Recurse -Force
                 $copied = $true
                 break
               } catch {
@@ -271,46 +405,66 @@ internal sealed class GitHubUpdater : IDisposable
               }
             }
             if (-not $copied) {
-              Set-Content -Path "{{errorLogPath}}" -Value $lastErr -Encoding UTF8
-            } elseif (Test-Path "{{errorLogPath}}") {
-              Remove-Item -Path "{{errorLogPath}}" -Force -ErrorAction SilentlyContinue
+              Set-Content -Path $errorLogPath -Value $lastErr -Encoding UTF8
+            } elseif (Test-Path -LiteralPath $errorLogPath) {
+              Remove-Item -LiteralPath $errorLogPath -Force -ErrorAction SilentlyContinue
             }
             {{relaunchCmd}}
-            """;
-        // Write UTF-8 with BOM so Windows PowerShell 5.1 handles non-ASCII paths cleanly.
-        await File.WriteAllTextAsync(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct);
 
-        if (launchSwapper)
-        {
-            var args = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"";
-            var psi = needsElevation
-                ? new ProcessStartInfo
-                {
-                    FileName = "powershell.exe",
-                    Arguments = args,
-                    UseShellExecute = true,
-                    Verb = "runas",
-                    WindowStyle = ProcessWindowStyle.Hidden
+            if ($copied) {
+              function Test-SafeCleanupTarget([string]$target, [string]$rootDir, [string]$runningDir) {
+                try {
+                  if ([string]::IsNullOrWhiteSpace($target) -or -not (Test-Path -LiteralPath $target)) { return $false }
+                  $fullTarget = [System.IO.Path]::GetFullPath($target).TrimEnd('\', '/')
+                  $fullRoot = [System.IO.Path]::GetFullPath($rootDir).TrimEnd('\', '/')
+                  $fullRun = [System.IO.Path]::GetFullPath($runningDir).TrimEnd('\', '/')
+                  if (-not $fullTarget.StartsWith($fullRoot + '\', [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+                  if ($fullTarget.Equals($fullRun, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+                  if ($fullRun.StartsWith($fullTarget + '\', [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+                  if ($fullTarget.StartsWith($fullRun + '\', [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+                  $item = Get-Item -LiteralPath $fullTarget -Force -ErrorAction Stop
+                  if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+                  return $true
+                } catch {
+                  return $false
                 }
-                : new ProcessStartInfo
-                {
-                    FileName = "powershell.exe",
-                    Arguments = args,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-            try
-            {
-                Process.Start(psi);
-            }
-            catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
-            {
-                throw new InvalidOperationException("已取消管理员权限授权，无法写入当前受保护目录（建议放到非 Program Files 目录以实现无弹窗静默更新）。");
-            }
-        }
+              }
 
-        return scriptPath;
+              function Remove-SafeTree([string]$target, [string]$rootDir, [string]$runningDir) {
+                if (-not (Test-SafeCleanupTarget $target $rootDir $runningDir)) { return $false }
+                $item = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+                if ($null -eq $item) { return $true }
+                if (-not $item.PSIsContainer) {
+                  try { Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue } catch {}
+                  return -not (Test-Path -LiteralPath $target)
+                }
+                $allRemoved = $true
+                Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                  if (-not (Remove-SafeTree $_.FullName $rootDir $runningDir)) {
+                    $allRemoved = $false
+                  }
+                }
+                if ($allRemoved) {
+                  try { Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue } catch {}
+                }
+                return -not (Test-Path -LiteralPath $target)
+              }
+
+              try {
+                Start-Sleep -Milliseconds 300
+                if (Test-SafeCleanupTarget $zipPath $updatesRoot $appDir) {
+                  Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+                }
+                $null = Remove-SafeTree $stageDir $updatesRoot $appDir
+                $null = Remove-SafeTree $workRoot $updatesRoot $appDir
+              } catch {
+                # Swapper cleanup is best-effort; startup cleanup in the relaunched process is the second safety layer.
+              }
+            }
+            """;
     }
+
+    private static string EscapePsSingleQuoted(string value) => value.Replace("'", "''");
 
     internal static bool CanWriteDirectory(string dir)
     {

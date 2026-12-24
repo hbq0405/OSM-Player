@@ -9,6 +9,19 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        // Self-test runs completely isolated before UI, registry, settings, or single-instance mutex initialization.
+        if (args.Any(a => a.Equals("--self-test", StringComparison.OrdinalIgnoreCase)))
+        {
+            string? selfTestReport = null;
+            for (var i = 0; i < args.Length - 1; i++)
+            {
+                if (args[i].Equals("--self-test-report", StringComparison.OrdinalIgnoreCase))
+                    selfTestReport = args[i + 1];
+            }
+            Environment.ExitCode = UpdateCleanupSelfTest.Run(selfTestReport);
+            return;
+        }
+
         ApplicationConfiguration.Initialize();
 
         var settings = AppSettings.Load();
