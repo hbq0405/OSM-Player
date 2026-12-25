@@ -95,23 +95,53 @@ internal static class Program
             try
             {
                 var json = Encoding.UTF8.GetString(Convert.FromBase64String(b64));
-                return JsonSerializer.Deserialize<BridgeMessage>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                var msg = JsonSerializer.Deserialize<BridgeMessage>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                if (msg != null && string.IsNullOrWhiteSpace(msg.Type) && uri.Host.Equals("pair", StringComparison.OrdinalIgnoreCase))
+                    msg.Type = "pair";
+                return msg;
             }
             catch { return null; }
         }
         return null;
     }
 
-    private static void ForwardToRunningInstance(int port, BridgeMessage command)
+    internal static HttpClient CreateLoopbackHttpClient(TimeSpan timeout)
     {
-        try
+        var handler = new HttpClientHandler
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
-            var json = JsonSerializer.Serialize(command);
-            var endpoint = command.Type.Equals("pair", StringComparison.OrdinalIgnoreCase) ? "/pair" : "/play";
-            http.PostAsync($"http://127.0.0.1:{port}{endpoint}", new StringContent(json, Encoding.UTF8, "application/json"))
-                .GetAwaiter().GetResult();
+            UseProxy = false,
+            Proxy = null
+        };
+        return new HttpClient(handler, disposeHandler: true)
+        {
+            Timeout = timeout
+        };
+    }
+
+    internal static bool ForwardToRunningInstance(int port, BridgeMessage command)
+    {
+        var json = JsonSerializer.Serialize(command);
+        var endpoint = command.Type.Equals("pair", StringComparison.OrdinalIgnoreCase) ? "/pair" : "/play";
+        var url = $"http://127.0.0.1:{port}{endpoint}";
+
+        using var http = CreateLoopbackHttpClient(TimeSpan.FromSeconds(4));
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                using var content = new StringContent(json, Encoding.UTF8, "application/json");
+                using var response = http.PostAsync(url, content).GetAwaiter().GetResult();
+                if (response.IsSuccessStatusCode)
+                    return true;
+            }
+            catch
+            {
+                // Retry once briefly in case the primary instance is still starting LocalApiServer.
+            }
+
+            if (attempt == 0)
+                Thread.Sleep(250);
         }
-        catch { }
+        return false;
     }
 }

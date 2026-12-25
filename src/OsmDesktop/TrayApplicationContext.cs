@@ -14,6 +14,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private static readonly TimeSpan PlayTriggeredCooldown = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan MenuOpenCooldown = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan FailedRetryCooldown = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan PairBalloonCooldown = TimeSpan.FromSeconds(3);
 
     private readonly AppSettings _settings;
     private readonly PlayerForm _player;
@@ -32,6 +33,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private string? _promptedTag;
     private bool _checkingUpdate;
     private bool _updating;
+    private DateTime _lastPairBalloonUtc = DateTime.MinValue;
 
     public TrayApplicationContext(AppSettings settings, string? smokeMedia, string? smokeReport, BridgeMessage? initialCommand = null)
     {
@@ -137,6 +139,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             if (_availableUpdate != null && !_updating)
                 _ = OnUpdateMenuClickAsync();
         };
+        _server.ExplicitPairSucceeded += NotifyPairSucceeded;
 
         if (string.IsNullOrWhiteSpace(smokeMedia) && IsAutoStartEnabled())
             SetAutoStart(true); // Keep auto-start path synced if user moved OSM-Player.exe.
@@ -150,10 +153,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
             _relay.StartSavedServers();
             if (initialCommand != null)
             {
-                _relay.MaybePairFromCommand(initialCommand);
-                if (initialCommand.Type.Equals("pair", StringComparison.OrdinalIgnoreCase))
+                var isExplicitPair = initialCommand.Type.Equals("pair", StringComparison.OrdinalIgnoreCase);
+                var paired = _relay.MaybePairFromCommand(initialCommand, forceRestart: isExplicitPair);
+                if (isExplicitPair)
                 {
-                    _trayIcon.ShowBalloonTip(3500, "OSM 浮窗挂件配对成功", "已完成同源信令配对，后续在浏览器播放不再弹出确认框。", ToolTipIcon.Info);
+                    if (paired)
+                        NotifyPairSucceeded();
                 }
                 else if (!string.IsNullOrWhiteSpace(initialCommand.Url))
                 {
@@ -207,6 +212,23 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var count = _relay.ConnectedCount;
         var suffix = count > 0 ? $" · 已配对 {count} 站（零弹窗）" : " · 就绪";
         _statusItem.Text = $"OSM 浮窗挂件 v{GitHubUpdater.CurrentVersion.ToString(3)}{suffix}";
+    }
+
+    private void NotifyPairSucceeded()
+    {
+        if (_player.IsDisposed) return;
+        UpdateTrayStatus();
+        if (!_trayIcon.Visible) return;
+
+        var now = DateTime.UtcNow;
+        if (now - _lastPairBalloonUtc < PairBalloonCooldown) return;
+        _lastPairBalloonUtc = now;
+
+        _trayIcon.ShowBalloonTip(
+            3500,
+            "OSM 浮窗挂件配对成功",
+            "已完成同源信令配对，后续在浏览器播放不再弹出确认框。",
+            ToolTipIcon.Info);
     }
 
     private static string FormatTrayTooltip(string? availableTag)
@@ -335,7 +357,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var isHttpUrl = mediaPath.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
             || mediaPath.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
         var targetUrl = isHttpUrl ? mediaPath : Path.GetFullPath(mediaPath);
-        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_settings.ListenPort}/") };
+        using var http = Program.CreateLoopbackHttpClient(TimeSpan.FromSeconds(15));
+        http.BaseAddress = new Uri($"http://127.0.0.1:{_settings.ListenPort}/");
 
         using var preflightReq = new HttpRequestMessage(HttpMethod.Options, "/play");
         preflightReq.Headers.Add("Origin", "https://osm.example.com");
@@ -719,6 +742,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _updateToast.Dispose();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
+        _server.ExplicitPairSucceeded -= NotifyPairSucceeded;
         _updater.Dispose();
         _server.Dispose();
         _relay.Dispose();

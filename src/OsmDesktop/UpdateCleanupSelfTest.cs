@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 
@@ -36,6 +38,8 @@ internal static class UpdateCleanupSelfTest
             RunCase("preserve_non_version_dirs_and_locked_file_tolerance", () => TestNonVersionDirsAndLockedFileTolerance(sandbox));
             RunCase("protect_reparse_points_and_junctions", () => TestProtectReparsePoints(sandbox));
             RunCase("layer1_powershell_swapper_cleanup_and_safety", () => TestLayer1PowerShellSwapper(sandbox));
+            RunCase("loopback_forward_bypasses_system_proxy", TestLoopbackForwardBypassesProxy);
+            RunCase("relay_worker_401_cleanup_and_pair_force_restart", TestRelayWorker401CleanupAndForceRestart);
         }
         finally
         {
@@ -489,6 +493,170 @@ internal static class UpdateCleanupSelfTest
                 Directory.Delete(linkPath, recursive: false);
         }
         catch { }
+    }
+
+    private static void TestLoopbackForwardBypassesProxy()
+    {
+        var port = GetFreeTcpPort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        string? receivedPath = null;
+        string? receivedBody = null;
+        var serverTask = Task.Run(async () =>
+        {
+            var ctx = await listener.GetContextAsync();
+            receivedPath = ctx.Request.Url?.AbsolutePath;
+            using (var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8))
+                receivedBody = await reader.ReadToEndAsync();
+            var payload = Encoding.UTF8.GetBytes("{\"ok\":true,\"paired\":true}");
+            ctx.Response.StatusCode = 200;
+            ctx.Response.ContentType = "application/json";
+            ctx.Response.ContentLength64 = payload.Length;
+            await ctx.Response.OutputStream.WriteAsync(payload);
+            ctx.Response.Close();
+        });
+
+        var oldHttpProxy = Environment.GetEnvironmentVariable("HTTP_PROXY");
+        var oldHttpProxyLower = Environment.GetEnvironmentVariable("http_proxy");
+        try
+        {
+            // Point environment proxy to an unreachable local port; UseProxy=false must bypass it.
+            Environment.SetEnvironmentVariable("HTTP_PROXY", "http://127.0.0.1:1");
+            Environment.SetEnvironmentVariable("http_proxy", "http://127.0.0.1:1");
+
+            var msg = new BridgeMessage
+            {
+                Type = "pair",
+                ApiOrigin = "http://127.0.0.1:8096",
+                ClientId = "selftest-client",
+                Token = "selftest-token"
+            };
+
+            var ok = Program.ForwardToRunningInstance(port, msg);
+            Assert(ok, "ForwardToRunningInstance should succeed even when HTTP_PROXY points to a dead proxy");
+            Assert(serverTask.Wait(TimeSpan.FromSeconds(5)), "Mock loopback listener did not receive forwarded request");
+            Assert(string.Equals(receivedPath, "/pair", StringComparison.OrdinalIgnoreCase), $"Expected /pair, got {receivedPath}");
+            Assert(receivedBody != null && receivedBody.Contains("selftest-client", StringComparison.Ordinal),
+                "Forwarded /pair payload missing clientId");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HTTP_PROXY", oldHttpProxy);
+            Environment.SetEnvironmentVariable("http_proxy", oldHttpProxyLower);
+            try { listener.Stop(); } catch { }
+        }
+    }
+
+    private static void TestRelayWorker401CleanupAndForceRestart()
+    {
+        var port = GetFreeTcpPort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        var requestCount = 0;
+        var secondRequestSeen = new ManualResetEventSlim(false);
+        var thirdRequestSeen = new ManualResetEventSlim(false);
+        using var serverCts = new CancellationTokenSource();
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                HttpListenerContext ctx;
+                try
+                {
+                    ctx = await listener.GetContextAsync().WaitAsync(serverCts.Token);
+                }
+                catch
+                {
+                    break;
+                }
+
+                var seq = Interlocked.Increment(ref requestCount);
+                if (seq == 1)
+                {
+                    ctx.Response.StatusCode = 401;
+                    ctx.Response.Close();
+                    continue;
+                }
+
+                // Keep SSE stream open until test stops or client cancels.
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        ctx.Response.StatusCode = 200;
+                        ctx.Response.ContentType = "text/event-stream";
+                        var ping = Encoding.UTF8.GetBytes(": ok\n\n");
+                        await ctx.Response.OutputStream.WriteAsync(ping, serverCts.Token);
+                        await ctx.Response.OutputStream.FlushAsync(serverCts.Token);
+                        if (seq == 2) secondRequestSeen.Set();
+                        if (seq >= 3) thirdRequestSeen.Set();
+                        await Task.Delay(Timeout.Infinite, serverCts.Token);
+                    }
+                    catch { }
+                    finally
+                    {
+                        try { ctx.Response.Abort(); } catch { }
+                    }
+                });
+            }
+        });
+
+        var settings = new AppSettings { ReadOnly = true };
+        var statusChanges = 0;
+        using var relay = new ServerRelayClient(
+            settings,
+            player: null,
+            handler: new HttpClientHandler { UseProxy = false, Proxy = null });
+        relay.StatusChanged += () => Interlocked.Increment(ref statusChanges);
+
+        try
+        {
+            var pairCmd = new BridgeMessage
+            {
+                Type = "pair",
+                ApiOrigin = $"http://127.0.0.1:{port}",
+                ClientId = "cid-401-test",
+                Token = "same-token"
+            };
+
+            Assert(relay.MaybePairFromCommand(pairCmd, forceRestart: false), "Initial MaybePairFromCommand should return true");
+
+            // Wait for the 401 response to exit the worker and clean up _workers so ConnectedCount returns to 0.
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (relay.ConnectedCount != 0 && DateTime.UtcNow < deadline)
+                Thread.Sleep(25);
+
+            Assert(relay.ConnectedCount == 0, $"Worker exiting on 401 must be removed from _workers (ConnectedCount={relay.ConnectedCount})");
+            Assert(Volatile.Read(ref statusChanges) >= 2, $"StatusChanged should fire on start and 401 cleanup (count={statusChanges})");
+
+            // Re-pairing with the exact same token and forceRestart:false must now recreate the worker.
+            Assert(relay.MaybePairFromCommand(pairCmd, forceRestart: false), "Second MaybePairFromCommand should return true");
+            Assert(secondRequestSeen.Wait(TimeSpan.FromSeconds(5)), "Worker did not reconnect after 401 cleanup with same token");
+            Assert(relay.ConnectedCount == 1, $"Expected ConnectedCount=1 after reconnect, got {relay.ConnectedCount}");
+
+            // Explicit /pair (forceRestart:true) with same token must replace the active worker immediately.
+            Assert(relay.MaybePairFromCommand(pairCmd, forceRestart: true), "Explicit forceRestart MaybePairFromCommand should return true");
+            Assert(thirdRequestSeen.Wait(TimeSpan.FromSeconds(5)), "Explicit forceRestart did not open a fresh relay connection");
+            Assert(relay.ConnectedCount == 1, $"Expected ConnectedCount=1 after forceRestart, got {relay.ConnectedCount}");
+        }
+        finally
+        {
+            serverCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { serverTask.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        }
+    }
+
+    private static int GetFreeTcpPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
     private static void CleanupSandbox(string sandbox)

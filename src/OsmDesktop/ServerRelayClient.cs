@@ -8,11 +8,11 @@ namespace OsmDesktop;
 internal sealed class ServerRelayClient : IDisposable
 {
     private readonly AppSettings _settings;
-    private readonly PlayerForm _player;
+    private readonly PlayerForm? _player;
     private readonly HttpClient _http;
     private readonly object _lock = new();
     private readonly Dictionary<string, (CancellationTokenSource Cts, string Token)> _workers = new(StringComparer.OrdinalIgnoreCase);
-    private readonly System.Windows.Forms.Timer _stateTimer;
+    private readonly System.Windows.Forms.Timer? _stateTimer;
     private PairedServerEntry? _activeSource;
     private volatile bool _disposed;
 
@@ -32,19 +32,34 @@ internal sealed class ServerRelayClient : IDisposable
     public event Action? StatusChanged;
 
     public ServerRelayClient(AppSettings settings, PlayerForm player)
+        : this(settings, player, handler: null)
+    {
+    }
+
+    internal ServerRelayClient(AppSettings settings, PlayerForm? player, HttpMessageHandler? handler)
     {
         _settings = settings;
         _player = player;
 
-        var handler = new HttpClientHandler();
-        if (settings.AllowInsecureTls)
-            handler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
-        _http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+        if (handler != null)
+        {
+            _http = new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
+        }
+        else
+        {
+            var defaultHandler = new HttpClientHandler();
+            if (settings.AllowInsecureTls)
+                defaultHandler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
+            _http = new HttpClient(defaultHandler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
+        }
 
-        _player.ActionRequested += OnPlayerAction;
-        _stateTimer = new System.Windows.Forms.Timer { Interval = 1200 };
-        _stateTimer.Tick += (_, _) => PushCurrentStateIfActive();
-        _stateTimer.Start();
+        if (_player != null)
+        {
+            _player.ActionRequested += OnPlayerAction;
+            _stateTimer = new System.Windows.Forms.Timer { Interval = 1200 };
+            _stateTimer.Tick += (_, _) => PushCurrentStateIfActive();
+            _stateTimer.Start();
+        }
     }
 
     public void StartSavedServers()
@@ -53,120 +68,153 @@ internal sealed class ServerRelayClient : IDisposable
             EnsureWorker(entry);
     }
 
-    public void PairAndConnect(string apiOrigin, string clientId, string token, bool forceRestart = true)
+    public bool PairAndConnect(string apiOrigin, string clientId, string token, bool forceRestart = true)
     {
         var origin = (apiOrigin ?? "").Trim().TrimEnd('/');
         var cid = (clientId ?? "").Trim();
         var tok = (token ?? "").Trim();
         if (string.IsNullOrEmpty(origin) || string.IsNullOrEmpty(cid) || string.IsNullOrEmpty(tok))
-            return;
+            return false;
 
         var entry = new PairedServerEntry { ApiOrigin = origin, ClientId = cid, Token = tok };
         _settings.UpsertPairedServer(origin, cid, tok);
         _activeSource = entry;
         EnsureWorker(entry, forceRestart: forceRestart);
+        return true;
     }
 
-    public void MaybePairFromCommand(BridgeMessage command)
+    public bool MaybePairFromCommand(BridgeMessage command, bool forceRestart = false)
     {
         var token = command.Token;
         if (string.IsNullOrWhiteSpace(token) && command.Headers != null)
         {
-            command.Headers.TryGetValue("X-Emby-Token", out token);
+            foreach (var kv in command.Headers)
+            {
+                if (kv.Key.Equals("X-Emby-Token", StringComparison.OrdinalIgnoreCase))
+                {
+                    token = kv.Value;
+                    break;
+                }
+            }
         }
         if (!string.IsNullOrWhiteSpace(command.ApiOrigin) &&
             !string.IsNullOrWhiteSpace(command.ClientId) &&
             !string.IsNullOrWhiteSpace(token))
         {
-            PairAndConnect(command.ApiOrigin!, command.ClientId!, token!, forceRestart: false);
+            return PairAndConnect(command.ApiOrigin!, command.ClientId!, token!, forceRestart: forceRestart);
         }
+        return false;
     }
 
     private void EnsureWorker(PairedServerEntry entry, bool forceRestart = false)
     {
         if (_disposed) return;
         var key = $"{entry.ApiOrigin}|{entry.ClientId}";
+        CancellationTokenSource? oldCts = null;
         CancellationTokenSource cts;
         lock (_lock)
         {
+            if (_disposed) return;
             if (_workers.TryGetValue(key, out var existing))
             {
                 if (!forceRestart && string.Equals(existing.Token, entry.Token, StringComparison.Ordinal))
                     return;
-                existing.Cts.Cancel();
-                existing.Cts.Dispose();
+                oldCts = existing.Cts;
             }
             cts = new CancellationTokenSource();
             _workers[key] = (cts, entry.Token);
         }
+        if (oldCts != null)
+        {
+            try { oldCts.Cancel(); } catch { }
+        }
         StatusChanged?.Invoke();
-        _ = Task.Run(() => RunWorkerLoopAsync(entry, cts.Token));
+        _ = Task.Run(() => RunWorkerLoopAsync(key, entry, cts));
     }
 
-    private async Task RunWorkerLoopAsync(PairedServerEntry entry, CancellationToken ct)
+    private async Task RunWorkerLoopAsync(string key, PairedServerEntry entry, CancellationTokenSource cts)
     {
+        var ct = cts.Token;
         var delayMs = 1500;
         var ver = Uri.EscapeDataString(GitHubUpdater.CurrentVersion.ToString(3));
 
-        while (!ct.IsCancellationRequested && !_disposed)
+        try
         {
-            try
+            while (!ct.IsCancellationRequested && !_disposed)
             {
-                var url = $"{entry.ApiOrigin.TrimEnd('/')}/api/tv/DesktopPlayer/Events?ClientId={Uri.EscapeDataString(entry.ClientId)}&Version={ver}&X-Emby-Token={Uri.EscapeDataString(entry.Token)}";
-                using var req = new HttpRequestMessage(HttpMethod.Get, url);
-                req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
-                req.Headers.TryAddWithoutValidation("X-Emby-Token", entry.Token);
-
-                using var res = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-                if (res.StatusCode == HttpStatusCode.Unauthorized || res.StatusCode == HttpStatusCode.Forbidden)
+                try
                 {
-                    // Stop spinning on expired token until browser re-pairs.
+                    var url = $"{entry.ApiOrigin.TrimEnd('/')}/api/tv/DesktopPlayer/Events?ClientId={Uri.EscapeDataString(entry.ClientId)}&Version={ver}&X-Emby-Token={Uri.EscapeDataString(entry.Token)}";
+                    using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                    req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+                    req.Headers.TryAddWithoutValidation("X-Emby-Token", entry.Token);
+
+                    using var res = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                    if (res.StatusCode == HttpStatusCode.Unauthorized || res.StatusCode == HttpStatusCode.Forbidden)
+                    {
+                        // Stop spinning on expired token until browser re-pairs.
+                        return;
+                    }
+                    res.EnsureSuccessStatusCode();
+                    delayMs = 1500;
+
+                    await using var stream = await res.Content.ReadAsStreamAsync(ct);
+                    using var reader = new StreamReader(stream, Encoding.UTF8);
+
+                    string eventName = "";
+                    var dataBuilder = new StringBuilder();
+
+                    while (!ct.IsCancellationRequested && !_disposed)
+                    {
+                        using var lineTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        lineTimeout.CancelAfter(TimeSpan.FromSeconds(45));
+                        var line = await reader.ReadLineAsync(lineTimeout.Token);
+                        if (line == null) break;
+                        if (line.Length == 0)
+                        {
+                            if (eventName == "command" && dataBuilder.Length > 0)
+                            {
+                                HandleIncomingCommand(entry, dataBuilder.ToString());
+                            }
+                            eventName = "";
+                            dataBuilder.Clear();
+                            continue;
+                        }
+                        if (line.StartsWith(':')) continue;
+                        if (line.StartsWith("event:", StringComparison.Ordinal))
+                            eventName = line[6..].Trim();
+                        else if (line.StartsWith("data:", StringComparison.Ordinal))
+                        {
+                            if (dataBuilder.Length > 0) dataBuilder.Append('\n');
+                            dataBuilder.Append(line[5..].TrimStart());
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested || _disposed)
+                {
                     return;
                 }
-                res.EnsureSuccessStatusCode();
-                delayMs = 1500;
-
-                await using var stream = await res.Content.ReadAsStreamAsync(ct);
-                using var reader = new StreamReader(stream, Encoding.UTF8);
-
-                string eventName = "";
-                var dataBuilder = new StringBuilder();
-
-                while (!ct.IsCancellationRequested && !_disposed)
+                catch
                 {
-                    using var lineTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    lineTimeout.CancelAfter(TimeSpan.FromSeconds(45));
-                    var line = await reader.ReadLineAsync(lineTimeout.Token);
-                    if (line == null) break;
-                    if (line.Length == 0)
-                    {
-                        if (eventName == "command" && dataBuilder.Length > 0)
-                        {
-                            HandleIncomingCommand(entry, dataBuilder.ToString());
-                        }
-                        eventName = "";
-                        dataBuilder.Clear();
-                        continue;
-                    }
-                    if (line.StartsWith(':')) continue;
-                    if (line.StartsWith("event:", StringComparison.Ordinal))
-                        eventName = line[6..].Trim();
-                    else if (line.StartsWith("data:", StringComparison.Ordinal))
-                    {
-                        if (dataBuilder.Length > 0) dataBuilder.Append('\n');
-                        dataBuilder.Append(line[5..].TrimStart());
-                    }
+                    try { await Task.Delay(delayMs, ct); } catch { return; }
+                    delayMs = Math.Min(delayMs * 2, 10000);
                 }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested || _disposed)
+        }
+        finally
+        {
+            var removed = false;
+            lock (_lock)
             {
-                return;
+                if (_workers.TryGetValue(key, out var current) && ReferenceEquals(current.Cts, cts))
+                {
+                    _workers.Remove(key);
+                    removed = true;
+                }
             }
-            catch
-            {
-                try { await Task.Delay(delayMs, ct); } catch { return; }
-                delayMs = Math.Min(delayMs * 2, 10000);
-            }
+            try { cts.Dispose(); } catch { }
+            if (removed && !_disposed)
+                StatusChanged?.Invoke();
         }
     }
 
@@ -177,7 +225,7 @@ internal sealed class ServerRelayClient : IDisposable
             var msg = JsonSerializer.Deserialize<BridgeMessage>(json, JsonOptions);
             if (msg == null || string.IsNullOrWhiteSpace(msg.Type)) return;
 
-            if (_player.IsDisposed || !_player.IsHandleCreated) return;
+            if (_player == null || _player.IsDisposed || !_player.IsHandleCreated) return;
             _player.BeginInvoke(() =>
             {
                 if (msg.Type.Equals("play", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(msg.Url))
@@ -198,7 +246,7 @@ internal sealed class ServerRelayClient : IDisposable
     private void OnPlayerAction(string type, string sessionId)
     {
         var source = _activeSource;
-        if (source == null || _disposed) return;
+        if (source == null || _player == null || _disposed) return;
         var state = _player.CurrentSnapshot();
         _ = PostReportAsync(source, state, type, sessionId);
         if (type == "closed") _activeSource = null;
@@ -207,7 +255,7 @@ internal sealed class ServerRelayClient : IDisposable
     private void PushCurrentStateIfActive()
     {
         var source = _activeSource;
-        if (source == null || _disposed || !_player.IsPlayingActive) return;
+        if (source == null || _player == null || _disposed || !_player.IsPlayingActive) return;
         var state = _player.CurrentSnapshot();
         _ = PostReportAsync(source, state, null, null);
     }
@@ -256,16 +304,22 @@ internal sealed class ServerRelayClient : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _player.ActionRequested -= OnPlayerAction;
-        _stateTimer.Stop();
-        _stateTimer.Dispose();
+        if (_player != null)
+            _player.ActionRequested -= OnPlayerAction;
+        if (_stateTimer != null)
+        {
+            _stateTimer.Stop();
+            _stateTimer.Dispose();
+        }
+        List<CancellationTokenSource> toCancel;
         lock (_lock)
         {
-            foreach (var entry in _workers.Values)
-            {
-                try { entry.Cts.Cancel(); entry.Cts.Dispose(); } catch { }
-            }
+            toCancel = _workers.Values.Select(v => v.Cts).ToList();
             _workers.Clear();
+        }
+        foreach (var cts in toCancel)
+        {
+            try { cts.Cancel(); } catch { }
         }
         _http.Dispose();
     }

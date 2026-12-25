@@ -22,6 +22,7 @@ internal sealed class LocalApiServer : IDisposable
     };
 
     public int Port { get; }
+    public event Action? ExplicitPairSucceeded;
 
     public LocalApiServer(PlayerForm player, ServerRelayClient relay, int port)
     {
@@ -135,8 +136,14 @@ internal sealed class LocalApiServer : IDisposable
 
                 if (path == "/pair" || message.Type.Equals("pair", StringComparison.OrdinalIgnoreCase))
                 {
-                    await OnUiAsync(() => { _relay.MaybePairFromCommand(message); return true; });
-                    await WriteJsonAsync(res, 200, new { ok = true, paired = true });
+                    var paired = await OnUiAsync(() =>
+                    {
+                        var ok = _relay.MaybePairFromCommand(message, forceRestart: true);
+                        if (ok)
+                            ExplicitPairSucceeded?.Invoke();
+                        return ok;
+                    });
+                    await WriteJsonAsync(res, 200, new { ok = true, paired });
                     return;
                 }
 
