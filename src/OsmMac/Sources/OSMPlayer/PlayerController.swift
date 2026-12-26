@@ -111,8 +111,11 @@ final class PlayerController {
 
         let ua = command.userAgent?.trimmingCharacters(in: .whitespaces) ?? ""
         mpv.set("user-agent", ua.isEmpty ? Self.defaultUserAgent : ua)
+        // mpv resends these headers after a 302, so the token would reach the CDN. Stream and subtitle
+        // URLs already carry it in the query string.
         let headers = (command.headers ?? [:])
             .filter { !$0.key.trimmingCharacters(in: .whitespaces).isEmpty && !$0.value.trimmingCharacters(in: .whitespaces).isEmpty }
+            .filter { $0.key.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare("X-Emby-Token") != .orderedSame }
             .map { "\($0.key.trimmingCharacters(in: .whitespaces)): \($0.value.trimmingCharacters(in: .whitespaces))" }
         mpv.set("http-header-fields", headers)
         let start = command.startTime ?? 0

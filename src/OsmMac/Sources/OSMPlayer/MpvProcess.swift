@@ -52,6 +52,9 @@ final class MpvProcess {
             "--demuxer-max-bytes=256MiB",
             "--demuxer-max-back-bytes=64MiB",
             "--demuxer-readahead-secs=60",
+            // mpv's default curl backend ignores the two options below and never times out a stalled
+            // read, so use lavf (same as MpvPlayer.cs).
+            "--curl-enabled=no",
             "--network-timeout=20",
             "--stream-lavf-o=reconnect=1,reconnect_delay_max=2",
             "--tls-verify=no",
