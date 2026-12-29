@@ -16,6 +16,20 @@ final class PlayerController {
     private var lastError: String?
     private var timer: Timer?
 
+    // Blu-ray ISO: parsed on discQueue, streamed to mpv by discServer.
+    private let discQueue = DispatchQueue(label: "osm.bluray", qos: .userInitiated)
+    private var discServer: BlurayStreamServer?
+    private var disc: BlurayDisc?
+    private var discSource: DiscSource?
+    private var discTitle: BlurayPlaylist?
+    private var tracks: [[String: Any]] = []
+    private var discGeneration = 0
+    private var discOpening = false
+    private var discProbed = false
+    private var discActivity: NSObjectProtocol?
+    /// Position and duration of the feature while an extra is playing.
+    private var featureState: (position: Double, duration: Double)?
+
     // Intro/commercial/outro skip (skipMode 1 = automatic), mirrors PlayerForm.RefreshUiTick.
     private var introAutoSkipped = false
     private var autoSkippedChapters = Set<String>()
@@ -49,6 +63,8 @@ final class PlayerController {
         NEXT script-message osm-next
         PREV script-message osm-prev
         ENTER script-message osm-skip
+        b script-message osm-bluray
+        B script-message osm-bluray
 
         """
         try? FileManager.default.createDirectory(at: AppSettings.directory, withIntermediateDirectories: true)
@@ -66,6 +82,11 @@ final class PlayerController {
             "上一集\tscript-message osm-prev",
             "下一集\tscript-message osm-next",
             "跳过片头 / 广告 / 片尾\tscript-message osm-skip",
+            "蓝光原盘\thidden=not p[\"user-data/osm/bluray\"]",
+            "\t标题…\tscript-message osm-bluray",
+            "\t章节\t$chapters",
+            "\t音轨…\tscript-message osm-audio",
+            "\t字幕…\tscript-message osm-subtitle",
             "",
             "音轨\t$audio-tracks",
             "字幕\t$sub-tracks",
@@ -78,6 +99,28 @@ final class PlayerController {
         ]
         try? FileManager.default.createDirectory(at: AppSettings.directory, withIntermediateDirectories: true)
         try? (rows.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }()
+
+    /// mpv only exposes its list picker to scripts; this one forwards the choice back over IPC.
+    private lazy var script: URL = {
+        let url = AppSettings.directory.appendingPathComponent("osm.lua")
+        let lua = """
+        local input = require "mp.input"
+        local utils = require "mp.utils"
+        mp.register_script_message("osm-pick", function(json)
+            local list = utils.parse_json(json)
+            input.select({
+                prompt = list.prompt,
+                items = list.items,
+                default_item = list.selected,
+                submit = function(index) mp.commandv("script-message", list.reply, list.values[index]) end,
+            })
+        end)
+
+        """
+        try? FileManager.default.createDirectory(at: AppSettings.directory, withIntermediateDirectories: true)
+        try? lua.write(to: url, atomically: true, encoding: .utf8)
         return url
     }()
 
@@ -96,10 +139,12 @@ final class PlayerController {
             lastError = "未找到 mpv，请重新安装 OSM Player"
             return
         }
-        if active != nil { reporter.stop(position: timePos, duration: effectiveDuration, completed: false) }
+        if active != nil { reporter.stop(position: reportedPosition, duration: reportedDuration, completed: false) }
+        closeDisc()
         active = command
         endedSessionId = ""
         lastError = nil
+        discProbed = false
         fileLoaded = false
         timePos = command.startTime ?? 0
         duration = 0
@@ -129,7 +174,12 @@ final class PlayerController {
         let wantFullscreen = command.fullscreen == true || (command.fullscreen != false && settings.defaultFullscreen && wasHidden)
         if wantFullscreen { mpv.set("fullscreen", true) }
 
-        mpv.command(["loadfile", command.url ?? "", "replace"])
+        if Self.isBlurayIso(command) {
+            mpv.command(["stop"])
+            openDisc(command)
+        } else {
+            mpv.command(["loadfile", command.url ?? "", "replace"])
+        }
         mpv.set("pause", false)
         subtitleTranslation.attach(mpv: mpv, command: command)
         reporter.begin(command)
@@ -176,7 +226,8 @@ final class PlayerController {
 
     func stopAndHide(notifyWeb: Bool) {
         let previous = active?.sessionId ?? ""
-        if active != nil { reporter.stop(position: timePos, duration: effectiveDuration, completed: false) }
+        if active != nil { reporter.stop(position: reportedPosition, duration: reportedDuration, completed: false) }
+        closeDisc()
         subtitleTranslation.reset()
         active = nil
         endedSessionId = ""
@@ -196,7 +247,8 @@ final class PlayerController {
     }
 
     func shutdown() {
-        if active != nil { reporter.stop(position: timePos, duration: effectiveDuration, completed: false) }
+        if active != nil { reporter.stop(position: reportedPosition, duration: reportedDuration, completed: false) }
+        closeDisc()
         subtitleTranslation.reset()
         active = nil
         mpv?.onExit = nil
@@ -208,8 +260,8 @@ final class PlayerController {
         var s = PlayerSnapshot()
         s.sessionId = active?.sessionId ?? ""
         s.itemId = active?.itemId ?? ""
-        s.currentTime = timePos
-        s.duration = effectiveDuration
+        s.currentTime = reportedPosition
+        s.duration = reportedDuration
         s.paused = mpv == nil ? true : paused
         s.buffering = active != nil && (!fileLoaded || pausedForCache)
         s.volume = volume
@@ -226,12 +278,14 @@ final class PlayerController {
     // MARK: - mpv
 
     private var effectiveDuration: Double { duration > 0 ? duration : (active?.duration ?? 0) }
+    private var reportedPosition: Double { featureState?.position ?? timePos }
+    private var reportedDuration: Double { featureState?.duration ?? effectiveDuration }
 
     private func ensureMpv() -> MpvProcess? {
         if let mpv, mpv.isRunning { return mpv }
         guard let binary = MpvProcess.locateBinary() else { return nil }
         do {
-            let p = try MpvProcess(binary: binary, inputConf: inputConf, menuConf: menuConf, ontop: settings.pinnedTopMost)
+            let p = try MpvProcess(binary: binary, inputConf: inputConf, menuConf: menuConf, script: script, ontop: settings.pinnedTopMost)
             p.onEvent = { [weak self] in self?.handle($0) }
             p.onExit = { [weak self, weak p] in
                 guard let self, self.mpv === p else { return }
@@ -254,14 +308,20 @@ final class PlayerController {
         case "file-loaded":
             onFileLoaded()
         case "end-file":
-            if ev["reason"] as? String == "error", active != nil {
-                subtitleTranslation.setEnabled(false)
-                lastError = "播放失败：\(ev["file_error"] as? String ?? "未知错误")"
-                Log.write("end-file error: \(ev["file_error"] as? String ?? "")")
+            if ev["reason"] as? String == "error", let play = active {
+                let reason = ev["file_error"] as? String ?? "未知错误"
+                Log.write("end-file error: \(reason)")
+                if reason.contains("unrecognized file format"), disc == nil, !discOpening, !discProbed {
+                    // .strm and extensionless links do not reveal that they point at an ISO.
+                    discProbed = true
+                    openDisc(play, fallbackError: "播放失败：\(reason)")
+                } else {
+                    playbackFailed("播放失败：\(reason)")
+                }
             }
         case "client-message":
             guard let args = ev["args"] as? [String], let name = args.first else { return }
-            clientMessage(name)
+            clientMessage(name, Array(args.dropFirst()))
         default:
             break
         }
@@ -286,6 +346,7 @@ final class PlayerController {
         case "sid": subtitleTranslation.onSidChanged(SubtitleTranslationController.parseInt(data))
         case "track-list":
             if let list = data as? [[String: Any]] {
+                tracks = list
                 subtitleTranslation.onTrackListChanged(list)
             }
         default: break
@@ -295,6 +356,11 @@ final class PlayerController {
     private func onFileLoaded() {
         guard let mpv, let play = active else { return }
         fileLoaded = true
+        if let discTitle {
+            mpv.set("chapter-list", discTitle.chapters.enumerated().map { ["title": "章节 \($0 + 1)", "time": $1] as [String: Any] })
+            // Track choices and external subtitles belong to the feature.
+            if discTitle.isExtra { return }
+        }
         if let a = play.audioOrdinal, a >= 0 { mpv.set("aid", a + 1) }
         var selectedExternal = false
         for sub in play.externalSubtitles ?? [] {
@@ -315,7 +381,7 @@ final class PlayerController {
         subtitleTranslation.onFileLoaded(currentTimeSec: timePos > 0 ? timePos : (play.startTime ?? 0))
     }
 
-    private func clientMessage(_ name: String) {
+    private func clientMessage(_ name: String, _ args: [String]) {
         guard let play = active else {
             if name == "osm-close" { mpv?.command(["stop"]) }
             return
@@ -330,6 +396,16 @@ final class PlayerController {
             if play.hasPrev == true { onAction?("prev", sid) } else { mpv?.showText("已经是第一集") }
         case "osm-skip":
             skipActiveChapter()
+        case "osm-bluray":
+            showDiscTitles()
+        case "osm-bluray-title":
+            if let title = disc?.titles.first(where: { String($0.id) == args.first }) { playDiscTitle(title) }
+        case "osm-audio":
+            if disc == nil { mpv?.command(["script-binding", "select/select-aid"]) } else { showDiscTracks("audio", "aid", "选择音轨：") }
+        case "osm-subtitle":
+            if disc == nil { mpv?.command(["script-binding", "select/select-sid"]) } else { showDiscTracks("sub", "sid", "选择字幕：") }
+        case "osm-aid", "osm-sid":
+            if let value = args.first { mpv?.set(String(name.dropFirst(4)), Int(value) ?? "no") }
         case "osm-toggle-sub-translate":
             subtitleTranslation.toggle()
         default:
@@ -339,7 +415,12 @@ final class PlayerController {
 
     private func onPlaybackEnded(fromOutroSkip: Bool) {
         guard let play = active else { return }
-        let dur = max(play.duration ?? 0, duration)
+        if discTitle?.isExtra == true {
+            mpv?.showText("播放完毕，按 B 选择其他标题", ms: 4000)
+            return
+        }
+        // The library's runtime may describe another cut than the disc title being played.
+        let dur = discTitle.map { max($0.duration, duration) } ?? max(play.duration ?? 0, duration)
         // A network EOF far before the known duration must not mark the item watched.
         if !fromOutroSkip, let url = URL(string: play.url ?? ""), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
            dur > 0, timePos + min(max(dur * 0.01, 5), 30) < dur {
@@ -355,6 +436,159 @@ final class PlayerController {
         onAction?("ended", sid)
     }
 
+    private func playbackFailed(_ message: String) {
+        subtitleTranslation.setEnabled(false)
+        lastError = message
+        mpv?.showText(message, ms: 4000)
+    }
+
+    // MARK: - Blu-ray ISO
+
+    private static func isBlurayIso(_ command: BridgeMessage) -> Bool {
+        if command.isBlurayIso == true || ["iso", "bluray"].contains(command.container?.lowercased() ?? "") { return true }
+        return URL(string: command.url ?? "")?.path.lowercased().hasSuffix(".iso") == true
+    }
+
+    /// Parses the disc and plays its main title. `fallbackError` is shown when the link is not an ISO at all.
+    private func openDisc(_ command: BridgeMessage, fallbackError: String? = nil) {
+        guard let url = URL(string: command.url ?? "") else { playbackFailed("蓝光原盘地址无效"); return }
+        let ua = command.userAgent?.trimmingCharacters(in: .whitespaces) ?? ""
+        let headers = (command.headers ?? [:]).filter { !$0.key.isEmpty && !$0.value.isEmpty }
+        let source = DiscSource(url: url, headers: headers, userAgent: ua.isEmpty ? Self.defaultUserAgent : ua)
+        discSource = source
+        discOpening = true
+        let generation = discGeneration
+        let began = Date()
+        discQueue.async { [weak self] in
+            let result = Result { () throws -> BlurayDisc in
+                // UDF images carry BEA01 / NSR0x volume descriptors from sector 16 on.
+                if let fallbackError {
+                    let head = try source.read(16 * UdfFilesystem.sector, 2 * UdfFilesystem.sector)
+                    let marks = [head.ascii(1, 5), head.ascii(UdfFilesystem.sector + 1, 5)]
+                    guard marks.contains(where: { $0 == "BEA01" || $0.hasPrefix("NSR0") }) else { throw DiscError(fallbackError) }
+                }
+                return try BlurayDisc(source: source, preferredPlaylist: command.blurayPlaylist)
+            }
+            DispatchQueue.main.async {
+                guard let self, self.discGeneration == generation else { return }
+                self.discOpening = false
+                switch result {
+                case .success(let disc):
+                    Log.write(String(format: "bluray opened in %.1fs, titles=%d, main=%05d, clips=%d",
+                                     Date().timeIntervalSince(began), disc.titles.count, disc.titles[0].id, disc.titles[0].items.count))
+                    self.disc = disc
+                    self.discActivity = ProcessInfo.processInfo.beginActivity(
+                        options: .userInitiatedAllowingIdleSystemSleep, reason: "Streaming Blu-ray to mpv")
+                    self.playDiscTitle(disc.titles[0])
+                case .failure(let error):
+                    Log.write("bluray open failed: \(error.localizedDescription)")
+                    self.closeDisc()
+                    if fallbackError == nil, (error as? DiscError)?.notBluray == true {
+                        // Other images (DVD): leave them to mpv, as before Blu-ray support.
+                        self.discProbed = true
+                        self.mpv?.command(["loadfile", command.url ?? "", "replace"])
+                        return
+                    }
+                    let message = error.localizedDescription
+                    self.playbackFailed(message == fallbackError ? message : "蓝光原盘加载失败：\(message)")
+                }
+            }
+        }
+    }
+
+    private func playDiscTitle(_ title: BlurayPlaylist) {
+        guard let disc, active != nil, title.id != discTitle?.id else { return }
+        let generation = discGeneration
+        discQueue.async { [weak self] in
+            let result = Result { try disc.stream(for: title) }
+            DispatchQueue.main.async {
+                guard let self, self.discGeneration == generation else { return }
+                do {
+                    let stream = try result.get()
+                    let server = try self.discServer ?? BlurayStreamServer()
+                    self.discServer = server
+                    self.load(title, server.publish(stream))
+                } catch {
+                    Log.write("bluray title \(title.id) failed: \(error.localizedDescription)")
+                    self.playbackFailed("蓝光原盘加载失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func load(_ title: BlurayPlaylist, _ url: String) {
+        guard let mpv else { return }
+        var start = 0.0
+        if discTitle == nil {
+            start = active?.startTime ?? 0
+        } else {
+            mpv.set("aid", "auto")
+            mpv.set("sid", "no")
+            if title.isExtra {
+                featureState = (reportedPosition, reportedDuration)
+            } else if let feature = featureState {
+                // Back from an extra: resume the feature where it was left.
+                start = feature.position
+                featureState = nil
+            }
+            mpv.showText(title.summary, ms: 3000)
+        }
+        discTitle = title
+        fileLoaded = false
+        lastError = nil
+        timePos = start
+        duration = 0
+        mpv.set("start", start > 0.2 ? String(format: "%.3f", start) : "none")
+        // The disc request headers are for the origin server, not for the local stream.
+        mpv.set("http-header-fields", [String]())
+        mpv.set("user-data/osm/bluray", true)
+        mpv.command(["loadfile", url, "replace"])
+        mpv.set("pause", false)
+    }
+
+    private func showDiscTitles() {
+        guard let disc else { mpv?.showText("当前播放的不是蓝光原盘"); return }
+        pick("选择原盘标题：", disc.titles.map { ($0.summary, String($0.id)) }, selected: discTitle.map { String($0.id) }, reply: "osm-bluray-title")
+    }
+
+    /// An M2TS carries no languages, so the tracks are named after the playlist entries with the same PID.
+    private func showDiscTracks(_ type: String, _ property: String, _ prompt: String) {
+        let streams = discTitle?.items.first?.streams ?? []
+        let choices = tracks.filter { $0["type"] as? String == type }.map { track -> (String, String) in
+            let id = track["id"] as? Int ?? 0
+            let codec = track["codec"] as? String ?? ""
+            let external = track["external"] as? Bool == true
+            let info = external ? nil : streams.first { $0.pid == track["src-id"] as? Int }
+            let name = info?.label(codec: codec) ?? track["title"] as? String ?? track["lang"] as? String ?? codec
+            return ("\(id). \(name)" + (external ? "（外挂）" : ""), String(id))
+        }
+        let selected = tracks.first { $0["type"] as? String == type && $0["selected"] as? Bool == true }?["id"] as? Int
+        pick(prompt, [("关闭", "no")] + choices, selected: selected.map(String.init) ?? "no", reply: "osm-" + property)
+    }
+
+    private func pick(_ prompt: String, _ choices: [(label: String, value: String)], selected: String?, reply: String) {
+        let list: [String: Any] = [
+            "prompt": prompt, "items": choices.map(\.label), "values": choices.map(\.value), "reply": reply,
+            "selected": (choices.firstIndex { $0.value == selected } ?? 0) + 1,
+        ]
+        guard let json = try? JSONSerialization.data(withJSONObject: list) else { return }
+        mpv?.command(["script-message-to", "osm", "osm-pick", String(decoding: json, as: UTF8.self)])
+    }
+
+    private func closeDisc() {
+        discGeneration += 1
+        discSource?.close()
+        discServer?.unpublish()
+        if let discActivity { ProcessInfo.processInfo.endActivity(discActivity) }
+        discActivity = nil
+        discSource = nil
+        disc = nil
+        discTitle = nil
+        discOpening = false
+        featureState = nil
+        mpv?.set("user-data/osm/bluray", false)
+    }
+
     // MARK: - Timer: progress report + intro/outro skip
 
     private func startTimer() {
@@ -363,7 +597,7 @@ final class PlayerController {
     }
 
     private func tick() {
-        guard active != nil else { return }
+        guard active != nil, featureState == nil else { return }
         reporter.tick(position: timePos, duration: effectiveDuration, paused: paused || !fileLoaded)
         subtitleTranslation.onTick(currentTimeSec: timePos, subDelaySec: subDelay, seeking: seeking)
         guard let chap = activeChapter(at: timePos) else {

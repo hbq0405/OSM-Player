@@ -14,6 +14,9 @@ struct BridgeMessage: Codable {
     var userAgent: String?
     var title: String?
     var url: String?
+    var container: String?
+    var isBlurayIso: Bool?
+    var blurayPlaylist: Int?
     var headers: [String: String]?
     var startTime: Double?
     var duration: Double?

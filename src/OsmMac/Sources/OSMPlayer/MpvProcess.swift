@@ -29,7 +29,7 @@ final class MpvProcess {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    init(binary: String, inputConf: URL, menuConf: URL, ontop: Bool) throws {
+    init(binary: String, inputConf: URL, menuConf: URL, script: URL, ontop: Bool) throws {
         socketPath = NSTemporaryDirectory() + "osm-player-\(getpid()).sock"
         unlink(socketPath)
         process.executableURL = URL(fileURLWithPath: binary)
@@ -43,6 +43,7 @@ final class MpvProcess {
             "--loop-playlist=inf",
             "--input-ipc-server=\(socketPath)",
             "--input-conf=\(inputConf.path)",
+            "--script=\(script.path)",
             "--hwdec=auto-safe",
             "--ontop=\(ontop ? "yes" : "no")",
             "--autofit=40%x40%",
@@ -67,8 +68,8 @@ final class MpvProcess {
             "--script-opts-append=select-menu_conf_path=\(menuConf.path)",
             "--script-opts-append=osc-playlist_prev_mbtn_left_command=script-message osm-prev",
             "--script-opts-append=osc-playlist_next_mbtn_left_command=script-message osm-next",
-            "--script-opts-append=osc-audio_track_mbtn_left_command=script-binding select/select-aid; script-message-to osc osc-hide",
-            "--script-opts-append=osc-sub_track_mbtn_left_command=script-binding select/select-sid; script-message-to osc osc-hide",
+            "--script-opts-append=osc-audio_track_mbtn_left_command=script-message osm-audio; script-message-to osc osc-hide",
+            "--script-opts-append=osc-sub_track_mbtn_left_command=script-message osm-subtitle; script-message-to osc osc-hide",
         ]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice

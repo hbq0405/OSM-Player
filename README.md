@@ -37,7 +37,9 @@ powershell -File tools\Build.ps1 -SelfContained
 
 播放由内置的官方 mpv（`tools/mpv-macos.lock.json` 锁定版本与 SHA-256）以独立窗口完成，VideoToolbox 硬解，使用 mpv 自带控制条。快捷键在 mpv 默认键位基础上增加：`<` / `>` 上一集/下一集，`Enter` 跳过片头片尾（自动跳片尾倒计时中按 Enter 取消），`q` 或关闭窗口结束播放。画面右键是中文菜单（上一集/下一集、跳过片头片尾、音轨、字幕、倍速、全屏、结束播放），控制条左下角的音轨/字幕按钮点击后弹出轨道列表。
 
-暂未移植：弹幕、BIF 进度缩略图、蓝光 ISO 菜单、MV 联动音轨、自动更新和品牌浮层。
+蓝光 ISO 原盘（BDMV）直接播放：边下边播、不落盘、不转码，自动选择正片并带章节；按 `B` 或右键「蓝光原盘」可切换标题（正片分支、花絮），并按盘内语言选择音轨和字幕。不支持 AACS / BD+ 加密盘和 BD-J 交互菜单；DVD 镜像仍由 mpv 直接打开。
+
+暂未移植：弹幕、BIF 进度缩略图、MV 联动音轨、自动更新和品牌浮层。
 
 安装：下载 `OSM-Player-macos-arm64.zip`（Apple 芯片）或 `OSM-Player-macos-x86_64.zip`（Intel），解压后把 `OSM-Player.app` 拖进「应用程序」并打开一次以注册 `osm-player://`。需要 macOS 15 及以上。包只做了 ad-hoc 签名、未公证，首次打开如被拦截，可在「系统设置 → 隐私与安全性」中点「仍要打开」，或执行：
 
